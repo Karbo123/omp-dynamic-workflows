@@ -8,11 +8,84 @@ JavaScript —— `agent()`、`parallel()`、`pipeline()`、阶段、重试、�
 
 **[English README](README.md)**
 
-- [环境要求](#环境要求) · [安装](#安装) · [快速上手](#快速上手)
+- [OMP Studio 分支](#omp-studio-分支) · [环境要求](#环境要求) · [安装](#安装) · [快速上手](#快速上手)
 - [斜杠命令](#斜杠命令) · [内置模式](#内置模式) · [工具接口](#工具接口)
 - [编写工作流](#编写工作流) · [模型分层](#模型分层)
 - [Web 控制台](#web-控制台) · [配置项](#配置项) · [环境变量](#环境变量) · [磁盘布局](#磁盘布局)
 - [开发与验证](#开发与验证)
+
+## OMP Studio 分支
+
+本分支由 [Karbo123](https://github.com/Karbo123) 维护，面向
+[omp-studio](https://github.com/DawnJson/omp-studio)。工作流引擎来自上游；本分支增加
+OMP Studio 使用的智能体图契约和运行时元数据。
+
+### 安装
+
+```bash
+omp plugin install github:Karbo123/omp-dynamic-workflows
+```
+
+不需要 OMP Studio 图视图时，可以继续安装上游包
+（`github:zerx-lab/omp-dynamic-workflows`）。本地开发按[本地开发](#本地开发)执行
+`omp plugin link .`。
+
+### 本分支的改动
+
+- `meta.graph` 增加 `work` / `decision` 节点，以及带标签的普通边和循环边。
+- `agent(..., { graph: "node-id" })` 把运行时的子智能体绑定到声明的节点。
+- run record 持久化 `graph` 和每个 agent 的 `graphId`，重载或恢复后 Studio 仍能还原图。
+- OMP Studio 读取这些记录，绘制声明的逻辑图；没有声明时回退到阶段概览。
+- 工作流触发不再改写用户消息，而是在 `before_agent_start` 注入隐藏的
+  `workflow-armed` 消息。
+- `pi-tui-legacy` 兼容层让现有 TUI 导航器和模型编辑器继续适配 OMP 19 的新 TUI API。
+
+### 图的实现方式
+
+工作流在 `meta` 中声明图，并在每次 `agent()` 调用时标注节点：
+
+```javascript
+export const meta = {
+  name: "review_loop",
+  description: "Review until the gate passes",
+  graph: {
+    nodes: [
+      { id: "scan", label: "Scan", kind: "work" },
+      { id: "gate", label: "Enough?", kind: "decision" },
+    ],
+    edges: [
+      { from: "scan", to: "gate", label: "next" },
+      { from: "gate", to: "scan", label: "retry", kind: "loop" },
+    ],
+  },
+};
+
+await agent("Scan the change", { label: "Scan", graph: "scan" });
+const enough = await agent("Is coverage enough? true or false", { label: "Gate", graph: "gate" });
+```
+
+`meta.graph.nodes` 是 Studio 唯一绘制的节点集合。`kind: "decision"` 仍然是普通
+agent，只是它返回判断或路由结论，出边标签说明分支含义。`kind: "loop"` 标记回边，
+Studio 用虚线绘制。没有 `graphId` 的 agent 会退化为按唯一 label 匹配。
+
+### Studio 中的展示
+
+OMP Studio 的工作流面板位于右侧，入口是子代理按钮左侧的工作流按钮。面板有两个 tab：
+
+- **Graph**：绘制声明的逻辑图；未声明 `meta.graph` 时绘制阶段/agent 概览。点击 agent
+  节点会打开对应会话。
+- **Sessions**：独立的子智能体下拉选择器和一个完整会话区，因此大量 fan-out 不会变成
+  一长串嵌套列表。
+
+Studio 从 `~/.omp/workflows/projects/<cwd-key>/runs`（以及兼容的 `.pi` /
+`PI_CODING_AGENT_DIR` 目录）读取 run record，按 session id 过滤，并在文件正在重写时
+保留最后一次有效快照。
+
+### 支持的功能
+
+上游的 `agent()`、`parallel()`、`pipeline()`、阶段、重试、质量辅助、预算、保存工作流、
+模型分层、TUI 导航器、Web 控制台和运行恢复都保留。图契约是可选的；没有
+`meta.graph` 的工作流照常运行，只是 Studio 使用阶段概览。
 
 ## 环境要求
 
@@ -25,7 +98,7 @@ JavaScript —— `agent()`、`parallel()`、`pipeline()`、阶段、重试、�
 ## 安装
 
 ```bash
-omp plugin install github:zerx-lab/omp-dynamic-workflows
+omp plugin install github:Karbo123/omp-dynamic-workflows
 ```
 
 装完不需要再构建：React 控制台的产物已预构建并提交在 `web/dist`。`omp plugin install` 底层调用
@@ -49,7 +122,7 @@ omp plugin link .
 
 ```bash
 # 1. 关键词触发 —— 交互消息中出现独立词 `workflow`/`workflows` 时，
-#    提交瞬间改写这条消息，强制本回合走工作流。
+#    挂载本回合的工作流；可见消息不会被改写。
 > 对比这两种设计方案，run a workflow
 
 # 2. 常驻 effort —— 任何“实质性”消息（≥16 字符且不是斜杠命令）都自动挂载工作流。
@@ -215,7 +288,7 @@ return { ledger, synthesis };
 
 ### 脚本契约
 
-- 首条语句必须是字面量 `export const meta = { name, description, phases?, model? }`。
+- 首条语句必须是字面量 `export const meta = { name, description, phases?, model?, graph? }`。
 - 至少调用一次 `agent()`；每次调用给一个简短唯一的 `label`；显式 `return` 可 JSON 序列化的纯数据 ——
   不能含函数、Promise、循环引用、BigInt 或句柄。
 - 纯 JavaScript：不能 `import`/`require`，不能碰文件系统。不确定性只能经 `args` 传入；`Date.now()`、
@@ -254,6 +327,7 @@ return { ledger, synthesis };
 |---|---|---|
 | `label` | string | 展示/journal 标签；简短且唯一 |
 | `phase` | string | 覆盖当前阶段 |
+| `graph` | string | 该 agent 对应的 `meta.graph` 节点 id；Studio 用它把运行时 agent 映射到图 |
 | `schema` | JSON Schema | 结构化输出；顶层必须是 `type: "object"`，返回已解析对象 |
 | `model` | string | 精确 `provider/modelId`（或裸 id）—— 优先级最高 |
 | `tier` | string | 已配置的分层名（`small` / `medium` / `big`） |
@@ -461,4 +535,5 @@ bun run web:build   # 构建控制台 → web/dist
 | `stop-semantics.test.ts` | 手动停止落为 `stopped`/`aborted` 而非 `error` |
 | `panel-ui.test.ts` | 紧凑面板的 spinner/耗时、导航器与保存位置文案 |
 | `schema-coercion.test.ts` | 结构化输出的 TypeBox convert/check 强制转换 |
-| `live-usage.test.ts` | 经 workflow 与 manager 的 token 用量聚合 |
+| `live-usage.test.ts` | 经 workflow 与 manager 的 token 用量聚合，含 graph 元数据 |
+| `workflow-editor.test.ts` | 隐藏 arming 消息；可见用户文本不被改写 |

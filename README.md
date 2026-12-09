@@ -9,11 +9,91 @@ Ported from `pi-dynamic-workflows` onto the current `@oh-my-pi/*` extension APIs
 
 **[中文文档 / Chinese README](README.zh-CN.md)**
 
-- [Requirements](#requirements) · [Install](#install) · [Quick start](#quick-start)
+- [OMP Studio fork](#omp-studio-fork) · [Requirements](#requirements) · [Install](#install) · [Quick start](#quick-start)
 - [Slash commands](#slash-commands) · [Built-in patterns](#built-in-patterns) · [Tools](#tools)
 - [Authoring a workflow](#authoring-a-workflow) · [Model tiers](#model-tiers)
 - [Web console](#web-console) · [Settings](#settings) · [Environment](#environment-variables) · [On disk](#on-disk-layout)
 - [Development](#development)
+
+## OMP Studio fork
+
+This fork is maintained by [Karbo123](https://github.com/Karbo123) for
+[omp-studio](https://github.com/DawnJson/omp-studio). The workflow engine is the upstream
+engine; this fork adds an agent-centric graph contract and the runtime metadata Studio uses
+to render it.
+
+### Install
+
+```bash
+omp plugin install github:Karbo123/omp-dynamic-workflows
+```
+
+Use the upstream package (`github:zerx-lab/omp-dynamic-workflows`) if you do not need the
+OMP Studio graph view. For a local checkout, run `omp plugin link .` as described in
+[Local development](#local-development).
+
+### What this fork changes
+
+- `meta.graph` adds work/decision nodes and labelled flow/loop edges.
+- `agent(..., { graph: "node-id" })` binds a runtime subagent to a declared node.
+- Run records persist `graph` and each agent's `graphId`, so Studio can restore the graph
+  after a reload or resume.
+- OMP Studio reads those records and draws either the declared logic graph or a phase
+  fallback.
+- The workflow trigger now injects a hidden `workflow-armed` message at
+  `before_agent_start`; the visible user message is never rewritten.
+- An OMP 19 compatibility shim (`pi-tui-legacy`) keeps the existing TUI navigator and model
+  editor working with the new host TUI API.
+
+### How the graph is implemented
+
+A workflow declares its graph in `meta` and tags every agent call:
+
+```javascript
+export const meta = {
+  name: "review_loop",
+  description: "Review until the gate passes",
+  graph: {
+    nodes: [
+      { id: "scan", label: "Scan", kind: "work" },
+      { id: "gate", label: "Enough?", kind: "decision" },
+    ],
+    edges: [
+      { from: "scan", to: "gate", label: "next" },
+      { from: "gate", to: "scan", label: "retry", kind: "loop" },
+    ],
+  },
+};
+
+await agent("Scan the change", { label: "Scan", graph: "scan" });
+const enough = await agent("Is coverage enough? true or false", { label: "Gate", graph: "gate" });
+```
+
+`meta.graph.nodes` are the only nodes Studio draws. `kind: "decision"` is still a normal
+agent; it returns a verdict or route, and the outgoing edge labels describe the branch.
+`kind: "loop"` marks a back edge, which Studio draws dashed. Nodes without a matching
+`graphId` are matched by a unique label as a fallback.
+
+### Studio behavior
+
+The Studio workflow panel is a right-side panel opened from the workflow button to the
+left of the subagents button. It has two tabs:
+
+- **Graph** shows the declared logic graph, or the phase/agent overview when a workflow
+  does not declare `meta.graph`. Clicking an agent node opens its session.
+- **Sessions** has an independent subagent picker and one transcript view, so a large
+  fan-out does not turn the panel into a long nested list.
+
+Studio reads the run records from `~/.omp/workflows/projects/<cwd-key>/runs` (and the
+compatible `.pi` / `PI_CODING_AGENT_DIR` locations), filters them by session id, and keeps
+the last good snapshot while a record is being rewritten.
+
+### Supported workflow features
+
+The upstream `agent()`, `parallel()`, `pipeline()`, phases, retries, quality helpers,
+budgets, saved workflows, model tiers, TUI navigator, web console and run resume remain
+available. The graph contract is optional; a workflow without `meta.graph` still runs
+normally and uses Studio's phase overview.
 
 ## Requirements
 
@@ -26,7 +106,7 @@ Ported from `pi-dynamic-workflows` onto the current `@oh-my-pi/*` extension APIs
 ## Install
 
 ```bash
-omp plugin install github:zerx-lab/omp-dynamic-workflows
+omp plugin install github:Karbo123/omp-dynamic-workflows
 ```
 
 Nothing to build afterwards: the React console is committed pre-built under `web/dist`.
@@ -52,7 +132,7 @@ Four ways in, from implicit to explicit:
 
 ```bash
 # 1. Trigger word — any interactive message containing the bounded word
-#    `workflow`/`workflows` is rewritten at submit time to force a workflow turn.
+#    `workflow`/`workflows` arms the turn. The visible message is not rewritten.
 > compare these two designs, run a workflow
 
 # 2. Standing effort — auto-arms every substantive message (≥16 chars, not a slash
@@ -224,7 +304,7 @@ return { ledger, synthesis };
 
 ### Script contract
 
-- First statement is a literal `export const meta = { name, description, phases?, model? }`.
+- First statement is a literal `export const meta = { name, description, phases?, model?, graph? }`.
 - Call `agent()` at least once, give every call a short unique `label`, and `return` plain
   JSON-serializable data — no functions, promises, cycles, BigInt, or handles.
 - Plain JavaScript: no `import`/`require`, no filesystem. Nondeterminism arrives through
@@ -264,6 +344,7 @@ script-side reads.
 |---|---|---|
 | `label` | string | Display/journal label; keep it short and unique |
 | `phase` | string | Overrides the current phase |
+| `graph` | string | `meta.graph` node id this agent implements; Studio uses it to map runtime agents onto the graph |
 | `schema` | JSON Schema | Structured output; must be a top-level `type: "object"`. Returns a parsed object |
 | `model` | string | Exact `provider/modelId` (or bare id) — highest priority |
 | `tier` | string | A configured tier name (`small` / `medium` / `big`) |
@@ -493,4 +574,5 @@ bun run web:build   # console bundle → web/dist
 | `stop-semantics.test.ts` | A manual stop settles as `stopped`/`aborted`, not `error` |
 | `panel-ui.test.ts` | Compact panel spinner/elapsed, navigator and save-location strings |
 | `schema-coercion.test.ts` | TypeBox convert/check coercion for structured agent output |
-| `live-usage.test.ts` | Token-usage aggregation through workflow and manager |
+| `live-usage.test.ts` | Token-usage aggregation through workflow and manager, including graph metadata |
+| `workflow-editor.test.ts` | Hidden arming message; visible user text is never rewritten |
