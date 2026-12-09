@@ -1,16 +1,41 @@
 export type { AdversarialReviewConfig } from "./adversarial-review.js";
-export { generateAdversarialReviewWorkflow, generateMultiPerspectiveWorkflow } from "./adversarial-review.js";
-export type { AgentRunOptions, AgentRunResult, WorkflowAgentOptions } from "./agent.js";
-export { listAvailableModelSpecs, listAvailableModels, WorkflowAgent } from "./agent.js";
-export type { AgentHistoryEntry, AgentHistoryKind, AgentHistoryRole } from "./agent-history.js";
+export {
+  generateAdversarialReviewWorkflow,
+  generateMultiPerspectiveWorkflow,
+} from "./adversarial-review.js";
+export type {
+  AgentRunOptions,
+  AgentRunResult,
+  WorkflowAgentOptions,
+} from "./agent.js";
+export {
+  listAvailableModelSpecs,
+  listAvailableModels,
+  WorkflowAgent,
+} from "./agent.js";
+export type {
+  AgentHistoryEntry,
+  AgentHistoryKind,
+  AgentHistoryRole,
+} from "./agent-history.js";
 export { compactAgentHistory } from "./agent-history.js";
 export type { AgentDefinition, AgentRegistry } from "./agent-registry.js";
-export { applyToolPolicy, listAgentTypes, loadAgentRegistry, resolveAgentType } from "./agent-registry.js";
+export {
+  applyToolPolicy,
+  listAgentTypes,
+  loadAgentRegistry,
+  resolveAgentType,
+} from "./agent-registry.js";
 export { registerBuiltinWorkflows } from "./builtin-commands.js";
 export { generateCodeReviewWorkflow, MAX_DIFF_CHARS } from "./code-review.js";
 export * from "./config.js";
 export type { HostNamespace, HostTypeBox } from "./omp-host.js";
-export { host, hostTypeBox, installHostRuntime, isHostRuntimeInstalled } from "./omp-host.js";
+export {
+  host,
+  hostTypeBox,
+  installHostRuntime,
+  isHostRuntimeInstalled,
+} from "./omp-host.js";
 export {
   isJsonSchemaValueValid,
   parseConfiguredThinkingLevel,
@@ -19,7 +44,10 @@ export {
   warmSchemaValidator,
 } from "./omp-lazy.js";
 export type { DeepResearchConfig } from "./deep-research.js";
-export { generateCodebaseAuditWorkflow, generateDeepResearchWorkflow } from "./deep-research.js";
+export {
+  generateCodebaseAuditWorkflow,
+  generateDeepResearchWorkflow,
+} from "./deep-research.js";
 export type {
   WorkflowAgentSnapshot,
   WorkflowAgentStatus,
@@ -55,7 +83,10 @@ export {
 export type { WorkflowLogger, WorkflowLoggerOptions } from "./logger.js";
 export { createWorkflowLogger } from "./logger.js";
 export type { ModelRoute, ModelRoutingConfig } from "./model-routing.js";
-export { parseModelRoutingFromMeta, resolveModelForPhase } from "./model-routing.js";
+export {
+  parseModelRoutingFromMeta,
+  resolveModelForPhase,
+} from "./model-routing.js";
 export type { ModelThinkingLevel, ResolvedModelSpec } from "./model-spec.js";
 export {
   canonicalModelSpec,
@@ -75,7 +106,11 @@ export {
   saveModelTierConfig,
   sortedTierNames,
 } from "./model-tier-config.js";
-export type { PersistedRunState, RunPersistence, RunStatus } from "./run-persistence.js";
+export type {
+  PersistedRunState,
+  RunPersistence,
+  RunStatus,
+} from "./run-persistence.js";
 export { createRunPersistence, generateRunId } from "./run-persistence.js";
 export {
   parseCommandArgs,
@@ -83,21 +118,42 @@ export {
   registerSavedWorkflow,
 } from "./saved-commands.js";
 export { SharedStore } from "./shared-store.js";
-export type { StructuredOutputCapture, StructuredOutputToolOptions } from "./structured-output.js";
+export type {
+  StructuredOutputCapture,
+  StructuredOutputToolOptions,
+} from "./structured-output.js";
 export { createStructuredOutputTool } from "./structured-output.js";
-export { deliverText, installResultDelivery, installTaskPanel, type TaskPanelOptions } from "./task-panel.js";
+export {
+  deliverText,
+  installResultDelivery,
+  installTaskPanel,
+  type TaskPanelOptions,
+} from "./task-panel.js";
 export type {
   AutoResumeDelayParams,
   SchedulableWorkflowManager,
   TimerHandle,
   UsageLimitSchedulerOptions,
 } from "./usage-limit-scheduler.js";
-export { computeAutoResumeDelayMs, parseResetHintMs, UsageLimitScheduler } from "./usage-limit-scheduler.js";
-export { createWebFetchTool, createWebSearchTool, createWebTools } from "./web-tools.js";
+export {
+  computeAutoResumeDelayMs,
+  parseResetHintMs,
+  UsageLimitScheduler,
+} from "./usage-limit-scheduler.js";
+export {
+  createWebFetchTool,
+  createWebSearchTool,
+  createWebTools,
+} from "./web-tools.js";
 export type {
   AgentOptions,
   JournalEntry,
   SharedRuntime,
+  WorkflowGraphEdge,
+  WorkflowGraphEdgeKind,
+  WorkflowGraphNode,
+  WorkflowGraphNodeKind,
+  WorkflowGraphSpec,
   WorkflowMeta,
   WorkflowMetaPhase,
   WorkflowRunOptions,
@@ -138,7 +194,7 @@ export type {
 export { createWorkflowControlTool } from "./workflow-control-tool.js";
 export {
   type ArmReason,
-  buildArmedWorkflowPrompt,
+  buildArmedWorkflowDirective,
   buildForcedWorkflowPrompt,
   endsWithTrigger,
   hasTrigger,
@@ -159,7 +215,11 @@ export {
   workflowProjectPaths,
   workflowUserSavedDir,
 } from "./workflow-paths.js";
-export type { SavedWorkflow, SaveLocationOption, WorkflowStorage } from "./workflow-saved.js";
+export type {
+  SavedWorkflow,
+  SaveLocationOption,
+  WorkflowStorage,
+} from "./workflow-saved.js";
 export {
   assertSafeSavedWorkflowName,
   createWorkflowStorage,
@@ -180,10 +240,16 @@ export {
   saveWorkflowSettings,
   saveWorkflowSettingsForCwd,
 } from "./workflow-settings.js";
-export type { WorkflowWebServer, WorkflowWebServerOptions } from "./web-server.js";
+export type {
+  WorkflowWebServer,
+  WorkflowWebServerOptions,
+} from "./web-server.js";
 export type { OutlineNode, WorkflowOutline } from "./web-outline.js";
 export { outlineWorkflowScript } from "./web-outline.js";
-export type { WorkflowToolInput, WorkflowToolOptions } from "./workflow-tool.js";
+export type {
+  WorkflowToolInput,
+  WorkflowToolOptions,
+} from "./workflow-tool.js";
 export { backgroundStartedText, createWorkflowTool } from "./workflow-tool.js";
 export {
   keyToAction,

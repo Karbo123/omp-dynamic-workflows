@@ -15,7 +15,13 @@ import {
   type RunPersistence,
   type RunStatus,
 } from "./run-persistence.js";
-import { type JournalEntry, parseWorkflowScript, runWorkflow, type WorkflowRunResult } from "./workflow.js";
+import {
+  type JournalEntry,
+  parseWorkflowScript,
+  runWorkflow,
+  type WorkflowGraphSpec,
+  type WorkflowRunResult,
+} from "./workflow.js";
 
 export interface ManagedRun {
   runId: string;
@@ -27,6 +33,8 @@ export interface ManagedRun {
   startedAt: Date;
   /** The real script, kept so the run can be resumed. */
   script: string;
+  /** Agent-centric graph from meta.graph, if declared. */
+  graph?: WorkflowGraphSpec;
   args?: unknown;
   /** Accumulated agent results for resume (deterministic call index -> result). */
   journal: JournalEntry[];
@@ -455,6 +463,7 @@ export class WorkflowManager extends EventEmitter {
       controller,
       startedAt: new Date(),
       script,
+      graph: parsed.meta.graph,
       args,
       journal: [],
       background: true,
@@ -483,6 +492,7 @@ export class WorkflowManager extends EventEmitter {
         runId,
         workflowName: parsed.meta.name,
         script,
+        graph: managed.graph,
         args,
         sessionId: this.sessionId,
         status: "running",
@@ -570,6 +580,7 @@ export class WorkflowManager extends EventEmitter {
       controller: new AbortController(),
       startedAt: new Date(),
       script,
+      graph: parsed.meta.graph,
       args,
       journal: [],
       background: false,
@@ -709,6 +720,7 @@ export class WorkflowManager extends EventEmitter {
             callId: event.id,
             label: event.label,
             phase: event.phase,
+            graphId: event.graphId,
             prompt: event.prompt,
             status: "running",
             model: event.model,
@@ -1068,6 +1080,7 @@ export class WorkflowManager extends EventEmitter {
         // Persist the real script + journal so the run can be resumed. Runs live
         // in workflow run storage — protect via directory permissions, not blanking.
         script: managed.script,
+        graph: managed.graph,
         args: managed.args,
         sessionId: this.sessionId,
         journal: keepsResumeJournal ? managed.journal : undefined,
@@ -1213,6 +1226,7 @@ export class WorkflowManager extends EventEmitter {
       // The (possibly edited) script + args become the run's own — persistRun()
       // writes them below, so a later resume of this run sees the edited script.
       script,
+      graph: persisted.graph ?? parseWorkflowScript(script).meta.graph,
       args,
       journal: persisted.journal ?? [],
       background: true,

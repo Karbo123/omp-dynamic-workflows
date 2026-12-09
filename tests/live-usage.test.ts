@@ -5,6 +5,7 @@ import { runWorkflow } from "../src/workflow.js";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createRunPersistence } from "../src/run-persistence.js";
 import type { WorkflowManagerOptions } from "../src/workflow-manager.js";
 import { WorkflowManager } from "../src/workflow-manager.js";
 
@@ -127,6 +128,40 @@ describe("live token usage", () => {
     expect(result.result).toBe("done");
     expect(events).toEqual([{ agentId: 1, total: 1000 }]);
     expect(result.tokenUsage?.total).toBe(1200);
+    rmSync(cwd, { recursive: true, force: true });
+  });
+});
+
+describe("workflow graph runtime", () => {
+  test("persists meta.graph and the agent graph id", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "omp-graph-runtime-"));
+    const manager = new WorkflowManager({
+      cwd,
+      agent: {
+        async run() {
+          return "done";
+        },
+      } as unknown as WorkflowManagerOptions["agent"],
+    });
+    const script = `export const meta = {
+      name: "graph_runtime",
+      description: "graph",
+      graph: {
+        nodes: [
+          { id: "scan", label: "Scan", kind: "work" },
+          { id: "gate", label: "Enough?", kind: "decision" },
+        ],
+        edges: [{ from: "scan", to: "gate", label: "next" }],
+      },
+    };
+    return await agent("scan", { label: "Scan", graph: "scan" });`;
+    const result = await manager.runSync(script);
+    const runId = manager.listRuns()[0]?.runId;
+    expect(runId).toBeDefined();
+    const persisted = createRunPersistence(cwd).load(runId as string);
+    expect(persisted?.graph?.nodes.map((node) => node.id)).toEqual(["scan", "gate"]);
+    expect(persisted?.agents[0]?.graphId).toBe("scan");
+    expect(result.result).toBe("done");
     rmSync(cwd, { recursive: true, force: true });
   });
 });

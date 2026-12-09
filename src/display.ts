@@ -12,6 +12,7 @@ export interface WorkflowAgentSnapshot {
   callId?: string;
   label: string;
   phase?: string;
+  graphId?: string;
   prompt: string;
   status: WorkflowAgentStatus;
   /** Full agent result, retained for the interactive detail pager. */

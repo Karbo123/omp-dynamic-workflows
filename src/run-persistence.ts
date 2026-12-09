@@ -6,6 +6,7 @@ import { join } from "node:path";
 import type { AgentUsage } from "./agent.js";
 import type { AgentHistoryEntry } from "./agent-history.js";
 import type { WorkflowErrorCode } from "./errors.js";
+import type { WorkflowGraphSpec } from "./workflow.js";
 import {
   ensureDir as ensureDirFs,
   listJsonFilesSafe,
@@ -25,6 +26,7 @@ export interface PersistedAgentState {
   callId?: string;
   label: string;
   phase?: string;
+  graphId?: string;
   prompt: string;
   status: "queued" | "running" | "done" | "error" | "skipped";
   result?: unknown;
@@ -48,6 +50,8 @@ export interface PersistedRunState {
   runId: string;
   workflowName: string;
   script: string;
+  /** Agent-centric graph declared by meta.graph. */
+  graph?: WorkflowGraphSpec;
   args?: unknown;
   /** The pi session this run belongs to. Runs persist on disk across sessions but
    * the navigator shows only the current session's runs (undefined = legacy/global). */

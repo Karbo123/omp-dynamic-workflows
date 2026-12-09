@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createRunPersistence, type PersistedRunState } from "../src/run-persistence.js";
+import { parseWorkflowScript } from "../src/workflow.js";
 import { workflowProjectPaths } from "../src/workflow-paths.js";
 
 const cwds: string[] = [];
@@ -93,5 +94,41 @@ describe("run persistence", () => {
     expect(ids).toContain("live");
     expect(ids).not.toContain("t1");
     expect(ids.filter((id) => id.startsWith("t"))).toEqual(["t2", "t3"]);
+  });
+});
+
+describe("workflow graph metadata", () => {
+  const script = `export const meta = {
+    name: "graph_flow",
+    description: "agent graph",
+    graph: {
+      nodes: [
+        { id: "scan", label: "Scan", kind: "work" },
+        { id: "gate", label: "Enough?", kind: "decision" },
+      ],
+      edges: [
+        { from: "scan", to: "gate", label: "next" },
+        { from: "gate", to: "scan", label: "again", kind: "loop" },
+      ],
+    },
+  };
+  return 1;`;
+
+  test("parses meta.graph and round-trips it through persistence", () => {
+    const parsed = parseWorkflowScript(script);
+    expect(parsed.meta.graph?.nodes.map((node) => node.id)).toEqual(["scan", "gate"]);
+    expect(parsed.meta.graph?.edges[1]?.kind).toBe("loop");
+
+    const cwd = tempProject();
+    const store = createRunPersistence(cwd);
+    store.save({ ...runState("run-graph"), graph: parsed.meta.graph });
+    expect(store.load("run-graph")?.graph).toEqual(parsed.meta.graph);
+  });
+
+  test("rejects duplicate nodes and dangling edges", () => {
+    const duplicate = script.replace('{ id: "gate", label: "Enough?", kind: "decision" }', '{ id: "scan", label: "Again" }');
+    expect(() => parseWorkflowScript(duplicate)).toThrow(/duplicate meta.graph node id/);
+    const dangling = script.replace('{ from: "scan", to: "gate", label: "next" }', '{ from: "scan", to: "missing" }');
+    expect(() => parseWorkflowScript(dangling)).toThrow(/edge to unknown node/);
   });
 });

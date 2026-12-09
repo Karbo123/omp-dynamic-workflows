@@ -302,7 +302,7 @@ Every exact fact below is projected from the installed extension's capability co
 
 - Classification: `script-contract`
 - Support: `supported`
-- Signature: `export const meta = { name: string, description: string, phases?: Array<{ title: string; detail?: string; model?: string }>, model?: string }`
+- Signature: `export const meta = { name: string, description: string, phases?: Array<{ title: string; detail?: string; model?: string }>, model?: string, graph?: { nodes: Array<{ id: string; label?: string; kind?: "work" | "decision"; phase?: string }>; edges: Array<{ from: string; to: string; label?: string; kind?: "flow" | "loop" }> } }`
 - Constraint: must be the first statement
 - Constraint: name and description must be nonblank strings
 - Constraint: metadata must use literal values; expressions such as string concatenation and template interpolation are rejected

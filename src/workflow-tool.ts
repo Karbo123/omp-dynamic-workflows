@@ -1,5 +1,5 @@
 import { defineTool, type ToolDefinition } from "./omp-api.js";
-import { Text } from "@oh-my-pi/pi-tui";
+import { Text } from "./pi-tui-compat.js";
 import { Type } from "./omp-typebox.js";
 import { BUILTIN_WORKFLOW_NAMES, resolveWorkflowInvocation } from "./builtin-workflows.js";
 import {
@@ -33,6 +33,7 @@ function buildWorkflowToolSchema() {
         description: [
           "Raw JavaScript workflow script, with no Markdown fences. Required unless `name` is given.",
           "First statement: export const meta = { name: 'short_snake_case', description: 'non-empty description' }. Add phases: [{ title: 'Phase' }] only when the workflow has named phases, and declare only phases it will use. With multiple phases, call phase('Exact Title') before each phase's work or set `phase` in the agent options.",
+          "When the workflow branches or loops, also declare meta.graph: nodes are agents ({ id, label, kind: 'work' | 'decision' }), edges are transitions ({ from, to, label?, kind?: 'loop' }), and each agent call sets graph: 'node id'. A decision node is still an agent that returns true/false or a route; label its outgoing edges.",
           "Use `await workflow(savedName, childArgs)` to run a saved workflow inline; nesting is limited to one level and shares the parent run's concurrency, agent, and token limits.",
           "Optional quality helpers include verify(), judgePanel(), loopUntilDry(), and completenessCheck().",
           "Optional control helpers include retry() and gate(); budget exposes total, spent(), and remaining(), and phase('Name', { budget: N }) sets a phase token limit.",

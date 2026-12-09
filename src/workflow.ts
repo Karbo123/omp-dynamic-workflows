@@ -50,12 +50,41 @@ export interface WorkflowMetaPhase {
   model?: string;
 }
 
+/** Agent-centric graph contract embedded in `meta.graph`. */
+export type WorkflowGraphNodeKind = "work" | "decision";
+export interface WorkflowGraphNode {
+  /** Stable id referenced by `agent(..., { graph: id })`. */
+  id: string;
+  label?: string;
+  /** `decision` agents return a verdict/route used to pick outgoing edges. */
+  kind?: WorkflowGraphNodeKind;
+  phase?: string;
+}
+export type WorkflowGraphEdgeKind = "flow" | "loop";
+export interface WorkflowGraphEdge {
+  from: string;
+  to: string;
+  /** Shown on the edge, e.g. "true", "false", "retry". */
+  label?: string;
+  /** Back edges are dashed in Studio. */
+  kind?: WorkflowGraphEdgeKind;
+}
+export interface WorkflowGraphSpec {
+  nodes: WorkflowGraphNode[];
+  edges: WorkflowGraphEdge[];
+}
+
 export interface WorkflowMeta {
   name: string;
   description: string;
   phases?: WorkflowMetaPhase[];
   /** Default model for agents whose phase has no route and that set no model/tier. */
   model?: string;
+  /**
+   * Agent-centric graph for Studio. Nodes are agents; edges are control flow.
+   * A decision node is still an agent, it just returns true/false (or a route).
+   */
+  graph?: WorkflowGraphSpec;
 }
 
 /** One cached agent() result, keyed by its deterministic call index. */
@@ -245,7 +274,14 @@ export interface WorkflowRunOptions extends WorkflowAgentOptions {
   onPhase?: (title: string) => void;
   /** Runtime behavior trace used by diagnostics and comprehension evidence. */
   onRuntimeEvent?: (event: WorkflowRuntimeEvent) => void;
-  onAgentStart?: (event: { id: string; label: string; phase?: string; prompt: string; model?: string }) => void;
+  onAgentStart?: (event: {
+    id: string;
+    label: string;
+    phase?: string;
+    graphId?: string;
+    prompt: string;
+    model?: string;
+  }) => void;
   onAgentEnd?: (event: {
     /**
      * Unique per agent() CALL (not per label — concurrent agents routinely
@@ -258,6 +294,7 @@ export interface WorkflowRunOptions extends WorkflowAgentOptions {
     id: string;
     label: string;
     phase?: string;
+    graphId?: string;
     result: unknown;
     tokens?: number;
     tokenUsage?: AgentUsage;
@@ -306,6 +343,12 @@ export interface WorkflowRunResult<T = unknown> {
 export interface AgentOptions<TSchemaDef extends TSchema | undefined = TSchema | undefined> {
   label?: string;
   phase?: string;
+  /**
+   * `meta.graph.nodes[].id` this call corresponds to. Studio uses it to map
+   * runtime agents onto the declared agent graph; omitted nodes fall back to a
+   * unique label match.
+   */
+  graph?: string;
   schema?: TSchemaDef;
   /**
    * Run this agent on a specific model (`provider/modelId` or a bare `modelId`).
@@ -415,6 +458,7 @@ export async function runWorkflow<T = unknown>(
 ): Promise<WorkflowRunResult<T>> {
   const started = Date.now();
   const { meta, body } = parseWorkflowScript(script);
+  const graphNodeIds = new Set(meta.graph?.nodes.map((node) => node.id) ?? []);
   // Per-phase model routing from meta.phases[].model, with meta.model as the default.
   const routingConfig = parseModelRoutingFromMeta(meta.phases, meta.model);
   const maxAgents = options.maxAgents ?? MAX_AGENTS_PER_RUN;
@@ -581,6 +625,10 @@ export async function runWorkflow<T = unknown>(
     }
 
     const assignedPhase = agentOptions.phase ?? state.currentPhase;
+    const graphId = agentOptions.graph?.trim() || undefined;
+    if (graphId && meta.graph && !graphNodeIds.has(graphId)) {
+      log(`agent "${agentOptions.label?.trim() ?? graphId}" graph id "${graphId}" is not declared in meta.graph`);
+    }
 
     // Per-phase soft sub-budget gate: a noisy phase can exhaust its own ceiling
     // without touching the run's overall budget. Soft (spent accrues post-agent),
@@ -663,11 +711,12 @@ export async function runWorkflow<T = unknown>(
     const hashMatches = cached != null && cached.hash === callHash;
     const cachedEmptyOutput = hashMatches && isEmptyTextAgentResult(cached.result, agentOptions.schema);
     if (hashMatches && !cachedEmptyOutput && callIndex < state.firstMiss) {
-      options.onAgentStart?.({ id: deltaKey, label, phase: assignedPhase, prompt, model: displayModel });
+      options.onAgentStart?.({ id: deltaKey, label, phase: assignedPhase, graphId, prompt, model: displayModel });
       options.onAgentEnd?.({
         id: deltaKey,
         label,
         phase: assignedPhase,
+        graphId,
         result: cached.result,
         tokens: 0,
         model: displayModel,
@@ -687,7 +736,7 @@ export async function runWorkflow<T = unknown>(
       const retryAttempts = normalizeAgentRetries(agentOptions.retries ?? options.agentRetries ?? 0);
       const maxAttempts = retryAttempts + 1;
 
-      options.onAgentStart?.({ id: deltaKey, label, phase: assignedPhase, prompt, model: displayModel });
+      options.onAgentStart?.({ id: deltaKey, label, phase: assignedPhase, graphId, prompt, model: displayModel });
 
       // Optional per-agent worktree isolation (deterministic name -> stable resume keys).
       // Precedence: explicit call-site isolation > agentDef isolation.
@@ -823,6 +872,7 @@ export async function runWorkflow<T = unknown>(
               id: deltaKey,
               label,
               phase: assignedPhase,
+              graphId,
               result,
               tokens,
               tokenUsage: usage,
@@ -864,6 +914,7 @@ export async function runWorkflow<T = unknown>(
               id: deltaKey,
               label,
               phase: assignedPhase,
+              graphId,
               result: null,
               tokens,
               tokenUsage: usage,
@@ -1477,6 +1528,49 @@ function validateMeta(meta: unknown): asserts meta is WorkflowMeta {
       if (!phase || typeof phase !== "object" || typeof (phase as WorkflowMetaPhase).title !== "string") {
         throw new Error("each meta phase must have a title string");
       }
+    }
+  }
+  if (value.graph !== undefined) validateGraph(value.graph);
+}
+
+function validateGraph(graph: unknown): asserts graph is WorkflowGraphSpec {
+  if (!graph || typeof graph !== "object") throw new Error("meta.graph must be an object");
+  const value = graph as WorkflowGraphSpec;
+  if (!Array.isArray(value.nodes) || value.nodes.length === 0) {
+    throw new Error("meta.graph.nodes must be a non-empty array");
+  }
+  if (!Array.isArray(value.edges)) throw new Error("meta.graph.edges must be an array");
+  const ids = new Set<string>();
+  for (const node of value.nodes) {
+    if (!node || typeof node !== "object") throw new Error("each meta.graph node must be an object");
+    if (typeof node.id !== "string" || node.id.trim() === "") {
+      throw new Error("each meta.graph node needs a non-empty id");
+    }
+    if (ids.has(node.id)) throw new Error(`duplicate meta.graph node id: ${node.id}`);
+    ids.add(node.id);
+    if (node.label !== undefined && typeof node.label !== "string") {
+      throw new Error(`meta.graph node "${node.id}" label must be a string`);
+    }
+    if (node.phase !== undefined && typeof node.phase !== "string") {
+      throw new Error(`meta.graph node "${node.id}" phase must be a string`);
+    }
+    if (node.kind !== undefined && node.kind !== "work" && node.kind !== "decision") {
+      throw new Error(`meta.graph node "${node.id}" kind must be "work" or "decision"`);
+    }
+  }
+  for (const edge of value.edges) {
+    if (!edge || typeof edge !== "object") throw new Error("each meta.graph edge must be an object");
+    if (typeof edge.from !== "string" || !ids.has(edge.from)) {
+      throw new Error(`meta.graph edge from unknown node: ${String(edge.from)}`);
+    }
+    if (typeof edge.to !== "string" || !ids.has(edge.to)) {
+      throw new Error(`meta.graph edge to unknown node: ${String(edge.to)}`);
+    }
+    if (edge.label !== undefined && typeof edge.label !== "string") {
+      throw new Error("meta.graph edge label must be a string");
+    }
+    if (edge.kind !== undefined && edge.kind !== "flow" && edge.kind !== "loop") {
+      throw new Error('meta.graph edge kind must be "flow" or "loop"');
     }
   }
 }
