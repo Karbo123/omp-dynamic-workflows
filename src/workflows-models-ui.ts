@@ -23,7 +23,7 @@ import {
   Spacer,
   Text,
   type TUI,
-} from "@oh-my-pi/pi-tui";
+} from "./pi-tui-compat.js";
 import { createSelectListTheme } from "./omp-theme.js";
 import { listAvailableModelSpecs, listAvailableModels } from "./agent.js";
 import {
@@ -142,7 +142,7 @@ export async function editSingleTier(
   // Build SelectItems: all available models as scrollable list
   const items: SelectItem[] = available.map((m) => ({ value: m, label: m }));
 
-  const selectedModel = await ctx.ui.custom<string | null>((tui: TUI, theme: Theme, _keybindings, done) => {
+  const selectedModel = await ctx.ui.custom<string | null>((tui: any, theme: any, _keybindings: any, done: (result: string | null) => void) => {
     const container = new Container();
 
     // Title showing current model

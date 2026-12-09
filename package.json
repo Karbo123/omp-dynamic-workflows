@@ -25,7 +25,8 @@
     ]
   },
   "dependencies": {
-    "acorn": "^8.16.0"
+    "acorn": "^8.16.0",
+    "pi-tui-legacy": "npm:@earendil-works/pi-tui@1.8.0"
   },
   "peerDependencies": {
     "@oh-my-pi/pi-ai": ">=17.2.4",

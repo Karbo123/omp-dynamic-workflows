@@ -15,8 +15,8 @@
 
 import { type ExtensionAPI, type ExtensionUIContext, type Theme } from "./omp-api.js";
 import { host } from "./omp-host.js";
-import type { Component, Focusable, MarkdownTheme, TUI } from "@oh-my-pi/pi-tui";
-import { Ellipsis, Markdown, parseKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@oh-my-pi/pi-tui";
+import type { Component, Focusable, MarkdownTheme, TUI } from "./pi-tui-compat.js";
+import { Ellipsis, Markdown, parseKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "./pi-tui-compat.js";
 import { createMarkdownTheme } from "./omp-theme.js";
 import type { AgentUsage } from "./agent.js";
 import type { ThemeLike, WorkflowAgentSnapshot, WorkflowSnapshot } from "./display.js";
@@ -1553,7 +1553,7 @@ function currentCount(state: NavigatorState, model: NavigatorModel): number {
   return 0;
 }
 
-import type { OverlayAnchor } from "@oh-my-pi/pi-tui";
+import type { OverlayAnchor } from "./pi-tui-compat.js";
 
 export interface NavigatorOptions {
   storage?: WorkflowStorage;
@@ -1576,7 +1576,7 @@ export function openWorkflowNavigator(
   const state = new NavigatorState();
 
   return ui.custom<void>(
-    (tui: TUI, theme: Theme, _keybindings, done: (r: undefined) => void) => {
+    (tui: any, theme: any, _keybindings: any, done: (r: undefined) => void) => {
       const rerender = () => tui.requestRender();
       const markdownTheme = createMarkdownTheme(theme);
       const renderCache = new NavigatorTextRenderCache();

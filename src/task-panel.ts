@@ -8,7 +8,7 @@
 
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionUIContext, Theme } from "./omp-api.js";
-import { type Component, type TUI, truncateToWidth, visibleWidth } from "@oh-my-pi/pi-tui";
+import { type Component, type TUI, truncateToWidth, visibleWidth } from "./pi-tui-compat.js";
 import {
   aggregateAgentUsage,
   fmtCost,
@@ -537,7 +537,7 @@ export function installTaskPanel(
 
   ui.setWidget(
     "workflow-tasks",
-    (tui: TUI, theme: Theme) => {
+    (tui: any, theme: any) => {
       const onEvent = () => tui.requestRender();
       for (const ev of RUN_EVENTS) manager.on(ev, onEvent);
       const onRunEnd = ({ runId }: { runId: string }) => clearTokenSamples(runId);
