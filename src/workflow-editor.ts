@@ -1,14 +1,27 @@
 /**
  * "Workflows mode" keyword trigger: while the submitted message contains the
  * bounded word `workflow`/`workflows` (or a configured custom trigger word),
- * the message is transformed at submit time to instruct Pi to actually run the
- * workflow tool. Detection is purely textual (`event.text` on the `input`
- * hook) — it does not depend on, or own, the host's editor component.
+ * the turn is marked as armed and a hidden context note tells the model it may
+ * use the workflow tool. Detection is purely textual (`event.text` on the
+ * `input` hook) — it does not depend on, or own, the host's editor component.
+ * The user's message itself is never rewritten.
  */
 
-import type { ExtensionAPI, ExtensionCommandContext } from "./omp-api.js";
-import { DEFAULT_KEYWORD_TRIGGER_WORD, normalizeKeywordTriggerWord } from "./config.js";
-import { type EffortState, effortDirective, isSubstantive } from "./effort-command.js";
+import type {
+  BeforeAgentStartEvent,
+  ExtensionAPI,
+  ExtensionCommandContext,
+  InputEvent,
+} from "./omp-api.js";
+import {
+  DEFAULT_KEYWORD_TRIGGER_WORD,
+  normalizeKeywordTriggerWord,
+} from "./config.js";
+import {
+  type EffortState,
+  effortDirective,
+  isSubstantive,
+} from "./effort-command.js";
 import {
   loadWorkflowSettings,
   saveWorkflowSettings,
@@ -25,20 +38,32 @@ function escapeRegExp(text: string): string {
 
 function triggerSource(triggerWord: string): string {
   const escaped = escapeRegExp(triggerWord);
-  const plural = triggerWord.toLowerCase() === DEFAULT_KEYWORD_TRIGGER_WORD ? "s?" : "";
+  const plural =
+    triggerWord.toLowerCase() === DEFAULT_KEYWORD_TRIGGER_WORD ? "s?" : "";
   return `(?<![/\\p{ID_Continue}$-])(?<!\\\\)${escaped}${plural}(?![/\\p{ID_Continue}$-])(?!\\\\)`;
 }
 
-function triggerRegex(triggerWord = DEFAULT_KEYWORD_TRIGGER_WORD, flags = "iu", atEnd = false): RegExp {
-  const word = normalizeKeywordTriggerWord(triggerWord) ?? DEFAULT_KEYWORD_TRIGGER_WORD;
+function triggerRegex(
+  triggerWord = DEFAULT_KEYWORD_TRIGGER_WORD,
+  flags = "iu",
+  atEnd = false,
+): RegExp {
+  const word =
+    normalizeKeywordTriggerWord(triggerWord) ?? DEFAULT_KEYWORD_TRIGGER_WORD;
   return new RegExp(`${triggerSource(word)}${atEnd ? "$" : ""}`, flags);
 }
 
-export function hasTrigger(text: string, triggerWord = DEFAULT_KEYWORD_TRIGGER_WORD): boolean {
+export function hasTrigger(
+  text: string,
+  triggerWord = DEFAULT_KEYWORD_TRIGGER_WORD,
+): boolean {
   return triggerRegex(triggerWord).test(text);
 }
 
-export function endsWithTrigger(textBeforeCursor: string, triggerWord = DEFAULT_KEYWORD_TRIGGER_WORD): boolean {
+export function endsWithTrigger(
+  textBeforeCursor: string,
+  triggerWord = DEFAULT_KEYWORD_TRIGGER_WORD,
+): boolean {
   return triggerRegex(triggerWord, "iu", true).test(textBeforeCursor);
 }
 
@@ -86,42 +111,36 @@ function armReasonClause(reason: ArmReason): string {
 const BACKGROUND_DELIVERY_REASSURANCE =
   "If you do call `workflow`, it runs in the background by default: this turn will end and the result is delivered back into the conversation automatically when it finishes — that's expected, not a stall, so you do not need to stay and block. Only pass background:false if the user is waiting for the result inline in this same turn.";
 
+/** Custom message type for the hidden, model-only arming note. */
+export const WORKFLOW_ARMED_MESSAGE_TYPE = "workflow-armed";
+
 /**
- * The directive appended to a submitted message when workflows mode is ARMED by a
- * HEURISTIC path — the keyword trigger or standing `/effort`. (The explicit
- * `/workflows run` command uses {@link buildForcedWorkflowPrompt} instead.)
+ * The hidden context note injected when workflows mode is ARMED by a HEURISTIC
+ * path — the keyword trigger or standing `/effort`. (The explicit `/workflows
+ * run` command uses {@link buildForcedWorkflowPrompt} instead.)
+ *
+ * This is a `before_agent_start` custom message with `display: false`, not text
+ * appended to the user's message: the model sees the authorization, while the
+ * chat bubble stays exactly what the user typed. The old text transform leaked
+ * the whole banner into every armed user bubble.
  *
  * This authorizes — it does not force. Arming is a confirmed opt-in signal that
  * lifts the always-on "do not call the tool" gate for THIS message; the model
  * still decides whether the message is actually a request to do work (→ call the
- * `workflow` tool) or just talk about workflows (→ answer directly). The old
- * "You MUST / the ONLY acceptable action / Do NOT answer directly" forcing text
- * caused two bugs: it over-triggered on messages that merely mention workflows
- * (#88), and — by commanding the model to emit nothing but one `workflow` call
- * and not talk — it produced a bare background run that ends the turn and leaves
- * the user at an idle prompt (#89).
- *
- * The banner therefore (1) LEADS with the decision boundary (question/trivial →
- * answer directly; a real decomposable request → call `workflow`) rather than
- * leading with "call the tool"; (2) states the truthful opt-in `reason` for THIS
- * path (no "the word you typed" on the effort path, where none was); and (3)
- * carries the #89 background/deliver-back reassurance so an ending turn reads as
- * expected. The how-to mechanics are NOT here — they live in the tool's static
- * `description` (see createWorkflowTool), visible whenever the model looks at the
- * tool, so they aren't re-injected per armed turn (#65).
+ * `workflow` tool) or just talk about workflows (→ answer directly). The banner
+ * therefore (1) LEADS with the decision boundary (question/trivial → answer
+ * directly; a real decomposable request → call `workflow`); (2) states the
+ * truthful opt-in `reason` for THIS path; and (3) carries the #89
+ * background/deliver-back reassurance so an ending turn reads as expected.
  *
  * `extraDirective` (e.g. an effort-tier nudge + EFFORT_CONVERSATIONAL_ESCAPE) is
  * appended when present.
  */
-export function buildArmedWorkflowPrompt(
-  text: string,
+export function buildArmedWorkflowDirective(
   opts: { reason?: ArmReason; extraDirective?: string } = {},
 ): string {
   const reason = opts.reason ?? "keyword";
   const lines = [
-    text,
-    "",
-    "---",
     "[workflows mode armed. Decide first: if this message is a question, a trivial task, or",
     "just talk (about workflows, this repo, or the tool itself), answer it directly and stay",
     "conversational — arming authorizes the tool, it does not force it. If it is a real,",
@@ -136,14 +155,18 @@ export function buildArmedWorkflowPrompt(
 
 /**
  * The directive for the explicit `/workflows run <prompt>` command. Unlike the
- * heuristic {@link buildArmedWorkflowPrompt}, `/workflows run` is a maximal-intent
- * command — the user typed a command whose whole purpose is to execute a workflow
- * now — so it does NOT get the "if it's a question, just answer" escape. It still
- * avoids the old MUST/ONLY forcing language (which caused #88/#89) and still
- * carries the #89 background/deliver-back reassurance so an ending turn reads as
- * expected. `extraDirective` (e.g. a standing effort-tier nudge) is appended.
+ * heuristic {@link buildArmedWorkflowDirective}, `/workflows run` is a
+ * maximal-intent command — the user typed a command whose whole purpose is to
+ * execute a workflow now — so it does NOT get the "if it's a question, just
+ * answer" escape. It still avoids the old MUST/ONLY forcing language (which
+ * caused #88/#89) and still carries the #89 background/deliver-back reassurance
+ * so an ending turn reads as expected. `extraDirective` (e.g. a standing
+ * effort-tier nudge) is appended.
  */
-export function buildForcedWorkflowPrompt(text: string, extraDirective?: string): string {
+export function buildForcedWorkflowPrompt(
+  text: string,
+  extraDirective?: string,
+): string {
   const lines = [
     text,
     "",
@@ -167,16 +190,24 @@ export function registerWorkflowTriggerCommand(
   settingsStore: WorkflowSettingsStore = DEFAULT_SETTINGS_STORE,
 ): void {
   pi.registerCommand?.("workflows-trigger", {
-    description: "Keyword workflow trigger: on | off | set <word> | reset | status",
+    description:
+      "Keyword workflow trigger: on | off | set <word> | reset | status",
     async handler(args: string, _ctx: ExtensionCommandContext) {
       const raw = args.trim();
       const [command = "status", ...rest] = raw.split(/\s+/);
       const arg = command.toLowerCase();
-      const say = (content: string) => pi.sendMessage({ customType: "workflows-trigger", content, display: true });
+      const say = (content: string) =>
+        pi.sendMessage({
+          customType: "workflows-trigger",
+          content,
+          display: true,
+        });
       if (arg === "on") {
         state.keywordTriggerEnabled = true;
         state.suppressedKeywordText = undefined;
-        const saved = persistWorkflowTriggerSettings(settingsStore, { keywordTriggerEnabled: true });
+        const saved = persistWorkflowTriggerSettings(settingsStore, {
+          keywordTriggerEnabled: true,
+        });
         await say(
           saved
             ? `Workflows keyword trigger on — mentioning ${triggerDisplayName(state.keywordTriggerWord)} in an interactive message will auto-arm workflows mode. Saved for new sessions.`
@@ -188,7 +219,9 @@ export function registerWorkflowTriggerCommand(
         state.keywordTriggerEnabled = false;
         state.active = false;
         state.suppressedKeywordText = undefined;
-        const saved = persistWorkflowTriggerSettings(settingsStore, { keywordTriggerEnabled: false });
+        const saved = persistWorkflowTriggerSettings(settingsStore, {
+          keywordTriggerEnabled: false,
+        });
         await say(
           saved
             ? `Workflows keyword trigger off — messages can mention ${triggerDisplayName(state.keywordTriggerWord)} without forcing the workflow tool. Saved for new sessions. Use /workflows-trigger on to restore.`
@@ -207,7 +240,9 @@ export function registerWorkflowTriggerCommand(
         }
         state.keywordTriggerWord = keywordTriggerWord;
         state.suppressedKeywordText = undefined;
-        const saved = persistWorkflowTriggerSettings(settingsStore, { keywordTriggerWord });
+        const saved = persistWorkflowTriggerSettings(settingsStore, {
+          keywordTriggerWord,
+        });
         await say(
           saved
             ? `Workflows keyword trigger word set to "${keywordTriggerWord}". Saved for new sessions.`
@@ -251,13 +286,22 @@ export function registerWorkflowProgressCommands(
     description: "Bottom progress panel: compact | detailed | status | max <N>",
     async handler(args: string, _ctx: ExtensionCommandContext) {
       const trimmed = args.trim();
-      const say = (content: string) => pi.sendMessage({ customType: "workflows-progress", content, display: true });
+      const say = (content: string) =>
+        pi.sendMessage({
+          customType: "workflows-progress",
+          content,
+          display: true,
+        });
       const spaceIdx = trimmed.indexOf(" ");
-      const verb = (spaceIdx === -1 ? trimmed : trimmed.slice(0, spaceIdx)).toLowerCase();
+      const verb = (
+        spaceIdx === -1 ? trimmed : trimmed.slice(0, spaceIdx)
+      ).toLowerCase();
       const rest = spaceIdx === -1 ? "" : trimmed.slice(spaceIdx + 1).trim();
 
       if (verb === "compact" || verb === "detailed") {
-        const saved = persistProgressSettings(settingsStore, { progressPanelMode: verb });
+        const saved = persistProgressSettings(settingsStore, {
+          progressPanelMode: verb,
+        });
         await say(
           saved
             ? `Workflow progress panel set to ${verb} — takes effect on the next render of a live run (no restart needed).`
@@ -275,11 +319,15 @@ export function registerWorkflowProgressCommands(
         }
         const n = Number.parseInt(rest, 10);
         if (!Number.isFinite(n) || n < 1) {
-          await say(`Invalid value "${rest}". Usage: /workflows-progress max <1-1000> (a whole number ≥ 1).`);
+          await say(
+            `Invalid value "${rest}". Usage: /workflows-progress max <1-1000> (a whole number ≥ 1).`,
+          );
           return;
         }
         const clamped = Math.min(1000, n);
-        const saved = persistProgressSettings(settingsStore, { progressPanelMaxAgents: clamped });
+        const saved = persistProgressSettings(settingsStore, {
+          progressPanelMaxAgents: clamped,
+        });
         await say(
           saved
             ? `Detailed progress now shows up to ${clamped} agents per phase.`
@@ -310,7 +358,8 @@ export function installWorkflowKeywordArming(
   const state: WorkflowModeState = {
     active: false,
     keywordTriggerEnabled: initialSettings.keywordTriggerEnabled ?? true,
-    keywordTriggerWord: initialSettings.keywordTriggerWord ?? DEFAULT_KEYWORD_TRIGGER_WORD,
+    keywordTriggerWord:
+      initialSettings.keywordTriggerWord ?? DEFAULT_KEYWORD_TRIGGER_WORD,
   };
 
   registerWorkflowTriggerCommand(pi, state, settingsStore);
@@ -318,28 +367,39 @@ export function installWorkflowKeywordArming(
 
   // Active tools saved while a turn is restricted to `workflow`; restored on turn_end.
   let savedTools: string[] | undefined;
+  // The input hook runs before the turn starts; before_agent_start then injects
+  // this note as a hidden custom message instead of rewriting the visible text.
+  let pendingArm: { reason: ArmReason; extraDirective?: string } | null = null;
 
-  // When armed at submit time, rewrite the user's message to force a workflow AND
-  // ensure the `workflow` tool is in the active tool set, so the model can call it.
-  // We keep all existing tools (bash, read, edit, write, web_search, etc.) because
-  // the model often needs them BEFORE writing the workflow script (e.g. exploring
-  // the codebase, reading files, searching for context). This only ADDS the
-  // workflow tool to the active set; no tools are removed (the original set is
-  // saved in `savedTools` and restored elsewhere).
+  // When armed at submit time, stage a model-only note AND ensure the `workflow`
+  // tool is in the active tool set, so the model can call it. The note is
+  // injected on before_agent_start with display:false; the user's bubble is not
+  // rewritten. We keep all existing tools (bash, read, edit, write, web_search,
+  // etc.) because the model often needs them BEFORE writing the workflow script
+  // (e.g. exploring the codebase, reading files, searching for context). This
+  // only ADDS the workflow tool to the active set; no tools are removed (the
+  // original set is saved in `savedTools` and restored elsewhere).
   //
   // NOTE: we check event.text directly (hasTrigger) rather than state.active from
   // the editor, because the editor's state is reset synchronously by submitValue()
   // BEFORE the input event fires (the actual prompt processing is async).
-  pi.on("input", (event: { source?: string; text?: string }) => {
-    if (event.source !== "interactive" || !event.text) return { action: "continue" } as const;
+  pi.on("input", (event: InputEvent) => {
+    if (event.source !== "interactive" || !event.text) return;
     // Arm either when the user typed the "workflow(s)" trigger, or when standing
     // effort mode is on and the message is a substantive request.
     const normalizedText = event.text.trim();
     const suppressed = state.suppressedKeywordText === normalizedText;
     if (suppressed) state.suppressedKeywordText = undefined;
-    const triggered = state.keywordTriggerEnabled && !suppressed && hasTrigger(event.text, state.keywordTriggerWord);
-    const byEffort = !triggered && !!effort && effort.level !== "off" && isSubstantive(event.text);
-    if (!triggered && !byEffort) return { action: "continue" } as const;
+    const triggered =
+      state.keywordTriggerEnabled &&
+      !suppressed &&
+      hasTrigger(event.text, state.keywordTriggerWord);
+    const byEffort =
+      !triggered &&
+      !!effort &&
+      effort.level !== "off" &&
+      isSubstantive(event.text);
+    if (!triggered && !byEffort) return;
     try {
       if (savedTools === undefined) {
         savedTools = pi.getActiveTools?.() ?? [];
@@ -359,17 +419,37 @@ export function installWorkflowKeywordArming(
     // questions about workflows.
     const extra =
       byEffort && effort
-        ? [effortDirective(effort.level), EFFORT_CONVERSATIONAL_ESCAPE].filter(Boolean).join(" ")
+        ? [effortDirective(effort.level), EFFORT_CONVERSATIONAL_ESCAPE]
+            .filter(Boolean)
+            .join(" ")
         : undefined;
-    const reason: ArmReason = byEffort ? "effort" : "keyword";
+    pendingArm = {
+      reason: byEffort ? "effort" : "keyword",
+      extraDirective: extra,
+    };
+  });
+
+  // Keep the user's bubble untouched: the arming note is model-only context.
+  pi.on("before_agent_start", (event: BeforeAgentStartEvent) => {
+    // `reason` exists on newer hosts; older hosts fire this only for prompts.
+    const reason = (event as BeforeAgentStartEvent & { reason?: string })
+      .reason;
+    if ((reason !== undefined && reason !== "prompt") || pendingArm === null)
+      return;
+    const arm = pendingArm;
+    pendingArm = null;
     return {
-      action: "transform",
-      text: buildArmedWorkflowPrompt(event.text, { reason, extraDirective: extra }),
-    } as const;
+      message: {
+        customType: WORKFLOW_ARMED_MESSAGE_TYPE,
+        content: buildArmedWorkflowDirective(arm),
+        display: false,
+      },
+    };
   });
 
   // Restore the user's full tool set once the forced turn completes.
   pi.on("turn_end", () => {
+    pendingArm = null;
     if (savedTools === undefined) return;
     const restore = savedTools;
     savedTools = undefined;
@@ -388,19 +468,29 @@ const DEFAULT_SETTINGS_STORE: WorkflowSettingsStore = {
   save: saveWorkflowSettings,
 };
 
-function loadInitialWorkflowSettings(settingsStore: WorkflowSettingsStore): WorkflowSettings {
+function loadInitialWorkflowSettings(
+  settingsStore: WorkflowSettingsStore,
+): WorkflowSettings {
   try {
     const settings = settingsStore.load();
     return {
       keywordTriggerEnabled: settings.keywordTriggerEnabled,
-      keywordTriggerWord: normalizeKeywordTriggerWord(settings.keywordTriggerWord) ?? DEFAULT_KEYWORD_TRIGGER_WORD,
+      keywordTriggerWord:
+        normalizeKeywordTriggerWord(settings.keywordTriggerWord) ??
+        DEFAULT_KEYWORD_TRIGGER_WORD,
     };
   } catch {
-    return { keywordTriggerEnabled: true, keywordTriggerWord: DEFAULT_KEYWORD_TRIGGER_WORD };
+    return {
+      keywordTriggerEnabled: true,
+      keywordTriggerWord: DEFAULT_KEYWORD_TRIGGER_WORD,
+    };
   }
 }
 
-function persistWorkflowTriggerSettings(settingsStore: WorkflowSettingsStore, settings: WorkflowSettings): boolean {
+function persistWorkflowTriggerSettings(
+  settingsStore: WorkflowSettingsStore,
+  settings: WorkflowSettings,
+): boolean {
   try {
     settingsStore.save(settings);
     return true;
@@ -410,15 +500,23 @@ function persistWorkflowTriggerSettings(settingsStore: WorkflowSettingsStore, se
 }
 
 function resolvedTriggerWord(keywordTriggerWord: string | undefined): string {
-  return normalizeKeywordTriggerWord(keywordTriggerWord) ?? DEFAULT_KEYWORD_TRIGGER_WORD;
+  return (
+    normalizeKeywordTriggerWord(keywordTriggerWord) ??
+    DEFAULT_KEYWORD_TRIGGER_WORD
+  );
 }
 
 function triggerDisplayName(keywordTriggerWord: string | undefined): string {
   const word = resolvedTriggerWord(keywordTriggerWord);
-  return word.toLowerCase() === DEFAULT_KEYWORD_TRIGGER_WORD ? "workflow/workflows" : `"${word}"`;
+  return word.toLowerCase() === DEFAULT_KEYWORD_TRIGGER_WORD
+    ? "workflow/workflows"
+    : `"${word}"`;
 }
 
-function persistProgressSettings(settingsStore: WorkflowSettingsStore, settings: WorkflowSettings): boolean {
+function persistProgressSettings(
+  settingsStore: WorkflowSettingsStore,
+  settings: WorkflowSettings,
+): boolean {
   try {
     settingsStore.save(settings);
     return true;
@@ -427,7 +525,9 @@ function persistProgressSettings(settingsStore: WorkflowSettingsStore, settings:
   }
 }
 
-function loadProgressMode(settingsStore: WorkflowSettingsStore): "compact" | "detailed" {
+function loadProgressMode(
+  settingsStore: WorkflowSettingsStore,
+): "compact" | "detailed" {
   try {
     return settingsStore.load().progressPanelMode ?? "compact";
   } catch {
