@@ -16,6 +16,8 @@
  * ever broken.
  */
 
+import type { CreateAgentSessionOptions } from "./omp-api.js";
+
 interface LazyHostModule<T> {
   /** Load (once) and cache the module. */
   warm(): Promise<T>;
@@ -46,20 +48,69 @@ function lazyHostModule<T>(specifier: string, load: () => Promise<T>): LazyHostM
   };
 }
 
-const thinkingModule = lazyHostModule("@oh-my-pi/pi-coding-agent/thinking", () =>
-  import("@oh-my-pi/pi-coding-agent/thinking"),
+/**
+ * The thinking selector the host's `createAgentSession()` accepts. Taken from
+ * the stable SDK option type rather than the `thinking` subpath: OMP 19 removed
+ * that entry's type surface along with the runtime module, while the option
+ * field stayed source-compatible across 17–19.
+ */
+type ConfiguredThinkingLevel = NonNullable<CreateAgentSessionOptions["thinkingLevel"]>;
+
+interface HostThinkingModule {
+  parseConfiguredThinkingLevel(value: unknown): ConfiguredThinkingLevel | undefined;
+}
+
+/**
+ * OMP ≤18 exports the level helpers from the `thinking` entry; OMP 19 moved
+ * them to `thinking/levels` and no longer serves the old subpath. Both imports
+ * are runtime-selected host layouts, so they must stay dynamic: a static import
+ * of either one would fail extension loading on the host version that lacks it
+ * and would pay the host-graph load cost up front.
+ */
+const thinkingModule = lazyHostModule<HostThinkingModule>(
+  "@oh-my-pi/pi-coding-agent/thinking",
+  async () => {
+    try {
+      return (await import("@oh-my-pi/pi-coding-agent/thinking")) as HostThinkingModule;
+    } catch (legacyError) {
+      try {
+        // @ts-ignore -- OMP 19-only path; the 17 dev SDK has no file here, and the
+        // 19 SDK resolves it (so an expected-error directive would be unused there).
+        return (await import("@oh-my-pi/pi-coding-agent/thinking/levels")) as HostThinkingModule;
+      } catch {
+        throw legacyError;
+      }
+    }
+  },
 );
 const frontmatterModule = lazyHostModule("@oh-my-pi/pi-utils/frontmatter", () =>
   import("@oh-my-pi/pi-utils/frontmatter"),
 );
 const schemaModule = lazyHostModule("@oh-my-pi/pi-ai/utils/schema", () => import("@oh-my-pi/pi-ai/utils/schema"));
+const languageFromPathModule = lazyHostModule("@oh-my-pi/pi-coding-agent/utils/lang-from-path", () =>
+  import("@oh-my-pi/pi-coding-agent/utils/lang-from-path"),
+);
 
 /** Resolve a configured thinking level. Loads the host `thinking` module on first use. */
 export async function parseConfiguredThinkingLevel(
   value: unknown,
-): Promise<ReturnType<Awaited<ReturnType<typeof thinkingModule.warm>>["parseConfiguredThinkingLevel"]>> {
+): Promise<ConfiguredThinkingLevel | undefined> {
   const module = await thinkingModule.warm();
   return module.parseConfiguredThinkingLevel(value as never);
+}
+
+/**
+ * Preload the host's language-from-path helper. OMP 19 dropped it from the
+ * injected `pi` namespace, but kept the `utils/lang-from-path` entry, so the
+ * navigator loads it on first open to keep syntax highlighting.
+ */
+export function warmLanguageFromPath(): Promise<unknown> {
+  return languageFromPathModule.warm();
+}
+
+/** Highlight language for a file path. Requires a prior `warmLanguageFromPath()`. */
+export function languageFromPath(filePath: string): string | undefined {
+  return languageFromPathModule.get().getLanguageFromPath(filePath);
 }
 
 /** Preload the frontmatter parser used by the synchronous agent-registry reader. */

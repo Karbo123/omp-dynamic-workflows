@@ -202,6 +202,7 @@ export default function extension(pi: ExtensionAPI) {
             cwd,
             port,
             token: process.env.OMP_WORKFLOW_WEB_TOKEN,
+            sessionId: ctx.sessionManager?.getSessionId(),
           });
           webServer = server;
           // Name the command in the same breath as the URL: the notice scrolls

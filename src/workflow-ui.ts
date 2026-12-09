@@ -13,11 +13,12 @@
  * Component shell (openWorkflowNavigator) wires them to live manager events.
  */
 
-import { type ExtensionAPI, type ExtensionUIContext, type Theme } from "./omp-api.js";
+import { type ExtensionAPI, type ExtensionUIContext } from "./omp-api.js";
 import { host } from "./omp-host.js";
-import type { Component, Focusable, MarkdownTheme, TUI } from "./pi-tui-compat.js";
+import { languageFromPath, warmLanguageFromPath } from "./omp-lazy.js";
+import type { Component, Focusable, MarkdownTheme } from "./pi-tui-compat.js";
 import { Ellipsis, Markdown, parseKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "./pi-tui-compat.js";
-import { createMarkdownTheme } from "./omp-theme.js";
+import { type CompatTheme, createMarkdownTheme } from "./omp-theme.js";
 import type { AgentUsage } from "./agent.js";
 import type { ThemeLike, WorkflowAgentSnapshot, WorkflowSnapshot } from "./display.js";
 import {
@@ -1128,7 +1129,7 @@ function renderNavigatorFrame(
         if (Array.isArray(a.history) && a.history.length) {
           body.push("", theme.fg("accent", theme.bold("History:")));
           for (let i = 0; i < a.history.length; i++) {
-            body.push(...renderHistoryEntryLines(a.history, i, width, markdownTheme, dim, renderCache));
+            body.push(...renderHistoryEntryLines(a.history, i, width, theme, markdownTheme, dim, renderCache));
           }
         }
         pushScrollable(body);
@@ -1154,7 +1155,7 @@ function renderNavigatorFrame(
         if (a.history?.length) {
           const start = Math.max(0, a.history.length - 2);
           for (let i = start; i < a.history.length; i++) {
-            const eventLines = renderHistoryEntryLines(a.history, i, width, markdownTheme, dim, renderCache);
+            const eventLines = renderHistoryEntryLines(a.history, i, width, theme, markdownTheme, dim, renderCache);
             body.push(...eventLines.slice(0, 4));
             if (eventLines.length > 4) body.push(dim("  … event continues in pager"));
           }
@@ -1285,6 +1286,19 @@ function writeCallSource(
   }
 }
 
+/** Extension language id for a read/write path. OMP ≤18 exposes the lookup on
+ * the injected namespace; OMP 19 moved it to `utils/lang-from-path`, loaded
+ * lazily (see warmLanguageFromPath) because it is no longer on `pi`. */
+function languageForPath(path: string): string | undefined {
+  const hostLookup: ((filePath: string) => string | undefined) | undefined = host().getLanguageFromPath;
+  if (typeof hostLookup === "function") return hostLookup(path);
+  try {
+    return languageFromPath(path);
+  } catch {
+    return undefined;
+  }
+}
+
 /** Infer source language for history that pi stores as raw tool text rather than
  * Markdown. Tool-call arguments are JSON; file writes and read results inherit
  * their source language from the requested path. */
@@ -1296,7 +1310,7 @@ function historyEntryLanguage(
   if (!entry) return undefined;
   if (entry.kind === "toolCall") {
     const write = writeCallSource(entry);
-    return write ? (host().getLanguageFromPath(write.path) ?? "text") : "json";
+    return write ? (languageForPath(write.path) ?? "text") : "json";
   }
   if (entry.kind !== "toolResult" || entry.toolName !== "read") return undefined;
 
@@ -1305,7 +1319,7 @@ function historyEntryLanguage(
     if (call?.kind !== "toolCall" || call.toolName !== "read") continue;
     try {
       const args = JSON.parse(asText(call.text)) as { path?: unknown };
-      return typeof args.path === "string" ? host().getLanguageFromPath(args.path) : undefined;
+      return typeof args.path === "string" ? languageForPath(args.path) : undefined;
     } catch {
       return undefined;
     }
@@ -1317,6 +1331,7 @@ function renderHistoryEntryLines(
   history: NonNullable<WorkflowAgentSnapshot["history"]>,
   index: number,
   width: number,
+  theme: ThemeLike,
   markdownTheme: MarkdownTheme | undefined,
   dim: (text: string) => string,
   renderCache?: NavigatorTextRenderCache,
@@ -1333,7 +1348,7 @@ function renderHistoryEntryLines(
   // edit renderer. Render it with Pi's native colors, line numbers, and
   // intra-line highlighting instead of showing the raw replacement JSON.
   if (entry.kind === "toolResult" && entry.toolName === "edit" && typeof entry.diff === "string") {
-    return [header, ...renderDiffLines(entry.diff, width, renderCache)];
+    return [header, ...renderDiffLines(entry.diff, width, theme, renderCache)];
   }
   if (editPath) return [header];
 
@@ -1408,15 +1423,38 @@ function renderMarkdownLines(
   return renderCache?.set(key, lines, key.length + lines.reduce((sum, line) => sum + line.length, 0)) ?? lines;
 }
 
+/** OMP 19 removed the display diff renderer from the injected extension
+ * namespace. Colorize the same compact/unified diff text with the host theme so
+ * line structure and ANSI alignment survive; only intra-line emphasis is lost. */
+function colorizeDiff(diff: string, theme: ThemeLike): string {
+  return diff
+    .split("\n")
+    .map((line) => {
+      if (line.startsWith("+++") || line.startsWith("---") || line.startsWith("@@") || line.startsWith("diff ")) {
+        return theme.fg("dim", line);
+      }
+      if (line.startsWith("+")) return theme.fg("toolDiffAdded", line);
+      if (line.startsWith("-")) return theme.fg("toolDiffRemoved", line);
+      return theme.fg("toolDiffContext", line);
+    })
+    .join("\n");
+}
+
 /** Render Pi's display-oriented edit diff inside the navigator's bounded
  * viewport while preserving its ANSI colors and intra-line highlights. */
-function renderDiffLines(diff: string, width: number, renderCache?: NavigatorTextRenderCache): string[] {
+function renderDiffLines(
+  diff: string,
+  width: number,
+  theme: ThemeLike,
+  renderCache?: NavigatorTextRenderCache,
+): string[] {
   const renderWidth = Math.max(1, width);
   const key = `diff:${renderWidth}:${diff}`;
   const cached = renderCache?.get(key);
   if (cached) return cached;
-  const lines = host()
-    .renderDiff(diff)
+  const hostRenderDiff: ((diffText: string) => string) | undefined = host().renderDiff;
+  const rendered = typeof hostRenderDiff === "function" ? hostRenderDiff(diff) : colorizeDiff(diff, theme);
+  const lines = rendered
     .split("\n")
     .flatMap((line) => wrapTextWithAnsi(`  ${line}`, renderWidth));
   return renderCache?.set(key, lines, key.length + lines.reduce((sum, line) => sum + line.length, 0)) ?? lines;
@@ -1562,11 +1600,31 @@ export interface NavigatorOptions {
   anchor?: OverlayAnchor;
 }
 
+/** The host surface the navigator shell uses across OMP 17–19. */
+interface NavigatorHost {
+  requestRender(): void;
+  /** OMP ≤18 pi-tui TUI. */
+  terminal?: { readonly rows?: number };
+  /** OMP 19 ExtensionUiHost. */
+  size?(): { readonly rows: number };
+}
+
+/** Overlay height source: OMP 19 reports size() rows; older hosts expose
+ *  TUI.terminal.rows. Fall back to the previous fixed 24 when neither exists. */
+function navigatorTerminalRows(tui: NavigatorHost): number {
+  if (typeof tui.size === "function") {
+    const rows = tui.size().rows;
+    if (Number.isFinite(rows) && rows > 0) return rows;
+  }
+  const rows = tui.terminal?.rows;
+  return typeof rows === "number" && rows > 0 ? rows : 24;
+}
+
 /**
  * Open the interactive `/workflows` navigator as a focused overlay. Resolves when
  * the user closes it (esc at the top level, or `q`).
  */
-export function openWorkflowNavigator(
+export async function openWorkflowNavigator(
   pi: ExtensionAPI,
   manager: WorkflowManager,
   ui: ExtensionUIContext,
@@ -1574,9 +1632,14 @@ export function openWorkflowNavigator(
 ): Promise<void> {
   const model = new NavigatorModel(manager, opts.storage);
   const state = new NavigatorState();
+  if (typeof host().getLanguageFromPath !== "function") {
+    // OMP 19 moved the lookup off the injected namespace. Load its replacement
+    // before the first render so agent history keeps syntax highlighting.
+    await warmLanguageFromPath().catch(() => undefined);
+  }
 
   return ui.custom<void>(
-    (tui: any, theme: any, _keybindings: any, done: (r: undefined) => void) => {
+    (tui: NavigatorHost, theme: CompatTheme, _keybindings: unknown, done: (r: undefined) => void) => {
       const rerender = () => tui.requestRender();
       const markdownTheme = createMarkdownTheme(theme);
       const renderCache = new NavigatorTextRenderCache();
@@ -1826,7 +1889,7 @@ export function openWorkflowNavigator(
           // Match the navigator's own viewport to the overlay's 92% maxHeight;
           // otherwise the host truncates the footer and bottom border before the
           // pager gets a chance to scroll them into view.
-          const terminalRows = tui.terminal?.rows ?? 24;
+          const terminalRows = navigatorTerminalRows(tui);
           const overlayRows = Math.max(8, Math.floor(terminalRows * 0.92));
           const contentRows = Math.max(6, overlayRows - 2); // top + bottom box borders
           const raw = model.withRenderFrame(() =>

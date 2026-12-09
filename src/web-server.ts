@@ -17,14 +17,15 @@
  */
 
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { existsSync, statSync } from "node:fs";
-import { join, normalize, sep } from "node:path";
+import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { dirname, join, normalize, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { BUILTIN_WORKFLOWS, resolveWorkflowInvocation } from "./builtin-workflows.js";
 import type { WorkflowAgentSnapshot, WorkflowSnapshot } from "./display.js";
 import { outlineWorkflowScript } from "./web-outline.js";
 import { parseWorkflowScript } from "./workflow.js";
 import type { WorkflowManager } from "./workflow-manager.js";
+import { workflowWebConsolePath } from "./workflow-paths.js";
 import { isSafeSavedWorkflowName, saveLocationOptions, type WorkflowStorage } from "./workflow-saved.js";
 
 /** Manager events mirrored to the browser. Same set the TUI task panel listens on. */
@@ -61,6 +62,13 @@ export interface WorkflowWebServerOptions {
   token?: string;
   /** Built UI root; defaults to the bundled `web/dist`. */
   webRoot?: string;
+  /**
+   * Owning pi session. When set, the console URL (with its bearer token) is
+   * written to a per-session handoff file so OMP Studio can offer to open it.
+   */
+  sessionId?: string;
+  /** Explicit handoff file; tests use it to stay out of the real `~/.omp`. */
+  statePath?: string;
 }
 
 export interface WorkflowWebServer {
@@ -340,14 +348,40 @@ export function startWorkflowWebServer(options: WorkflowWebServerOptions): Workf
   }
 
   const port = server.port ?? options.port ?? 0;
+  const url = `http://${hostname}:${port}/?token=${token}`;
+  const statePath = options.statePath ?? (options.sessionId ? workflowWebConsolePath(cwd, options.sessionId) : undefined);
+  if (statePath) {
+    try {
+      mkdirSync(dirname(statePath), { recursive: true });
+      writeFileSync(
+        statePath,
+        `${JSON.stringify(
+          {
+            url,
+            port,
+            pid: process.pid,
+            sessionId: options.sessionId ?? null,
+            cwd,
+            startedAt: new Date().toISOString(),
+          },
+          null,
+          2,
+        )}\n`,
+        { encoding: "utf-8", mode: 0o600 },
+      );
+    } catch (error) {
+      // The console still works; only Studio's button loses its target.
+      process.stderr.write(`omp-dynamic-workflows: could not write the Studio console handle: ${String(error)}\n`);
+    }
+  }
   return {
-    url: `http://${hostname}:${port}/?token=${token}`,
+    url,
     port,
     token,
     ownsRun: (runId) => ownedRuns.has(runId),
     stop() {
       clearInterval(heartbeat);
-      if (snapshotTimer) clearTimeout(snapshotTimer);
+      clearTimeout(snapshotTimer);
       for (const [type, listener] of listeners) manager.off(type, listener);
       for (const client of clients.values()) {
         try {
@@ -358,6 +392,14 @@ export function startWorkflowWebServer(options: WorkflowWebServerOptions): Workf
       }
       clients.clear();
       server.stop(true);
+      if (statePath) {
+        try {
+          const handle = JSON.parse(readFileSync(statePath, "utf-8")) as { url?: unknown };
+          if (handle.url === url) unlinkSync(statePath);
+        } catch {
+          // Missing or already replaced by a newer server: nothing to clean.
+        }
+      }
     },
   };
 }

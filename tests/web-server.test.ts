@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentRunOptions } from "../src/agent.js";
@@ -247,6 +247,35 @@ describe("workflow web server", () => {
       },
       { run: () => gate.promise },
     );
+  });
+
+  test("writes a Studio handoff file and removes it on stop", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "omp-web-handle-"));
+    const stateDir = mkdtempSync(join(tmpdir(), "omp-web-handle-state-"));
+    const statePath = join(stateDir, "session-1.json");
+    const manager = new WorkflowManager({ cwd, agent: { run: async () => "ok" } as never });
+    const server = startWorkflowWebServer({
+      manager,
+      storage: createWorkflowStorage(cwd),
+      cwd,
+      port: 0,
+      token: TOKEN,
+      sessionId: "session-1",
+      statePath,
+    });
+    try {
+      const handle = JSON.parse(readFileSync(statePath, "utf8")) as Record<string, unknown>;
+      expect(handle["url"]).toBe(server.url);
+      expect(handle["port"]).toBe(server.port);
+      expect(handle["pid"]).toBe(process.pid);
+      expect(handle["sessionId"]).toBe("session-1");
+      expect(handle["cwd"]).toBe(cwd);
+    } finally {
+      server.stop();
+      expect(existsSync(statePath)).toBe(false);
+      rmSync(cwd, { recursive: true, force: true });
+      rmSync(stateDir, { recursive: true, force: true });
+    }
   });
 
   test("saving writes to the chosen scope and reports overwrite targets", async () => {

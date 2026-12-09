@@ -14,7 +14,7 @@
  */
 
 
-import { type ExtensionCommandContext, type Theme } from "./omp-api.js";
+import type { ExtensionCommandContext } from "./omp-api.js";
 import {
   Container,
   type SelectItem,
@@ -22,9 +22,8 @@ import {
   type SelectListTheme,
   Spacer,
   Text,
-  type TUI,
 } from "./pi-tui-compat.js";
-import { createSelectListTheme } from "./omp-theme.js";
+import { type CompatTheme, createSelectListTheme } from "./omp-theme.js";
 import { listAvailableModelSpecs, listAvailableModels } from "./agent.js";
 import {
   formatModelSpecWithThinking,
@@ -118,6 +117,11 @@ function fromThinkingChoice(choice: string | undefined): ModelThinkingLevel | un
   return THINKING_LEVELS.find((level) => level === choice);
 }
 
+/** The OMP ≤18 TUI / OMP 19 ExtensionUiHost surface the picker uses. */
+interface ModelPickerHost {
+  requestRender(): void;
+}
+
 /**
  * Interactive editor for a single tier — scrollable model picker plus optional
  * thinking-level picker.
@@ -142,45 +146,52 @@ export async function editSingleTier(
   // Build SelectItems: all available models as scrollable list
   const items: SelectItem[] = available.map((m) => ({ value: m, label: m }));
 
-  const selectedModel = await ctx.ui.custom<string | null>((tui: any, theme: any, _keybindings: any, done: (result: string | null) => void) => {
-    const container = new Container();
+  const selectedModel = await ctx.ui.custom<string | null>(
+    (
+      tui: ModelPickerHost,
+      theme: CompatTheme,
+      _keybindings: unknown,
+      done: (result: string | null) => void,
+    ) => {
+      const container = new Container();
 
-    // Title showing current model
-    const titleText = current
-      ? `Pick a model for "${tierName}" (current: ${current})`
-      : `Pick a model for "${tierName}"`;
-    container.addChild(new Text(theme.fg("accent", titleText), 1, 0));
-    container.addChild(new Spacer(1));
+      // Title showing current model
+      const titleText = current
+        ? `Pick a model for "${tierName}" (current: ${current})`
+        : `Pick a model for "${tierName}"`;
+      container.addChild(new Text(theme.fg("accent", titleText), 1, 0));
+      container.addChild(new Spacer(1));
 
-    const selectTheme: SelectListTheme = createSelectListTheme(theme);
+      const selectTheme: SelectListTheme = createSelectListTheme(theme);
 
-    const selectList = new SelectList(items, 12, selectTheme);
+      const selectList = new SelectList(items, 12, selectTheme);
 
-    // Preselect the current base model even when the stored tier has :thinking.
-    if (currentParts.modelSpec) {
-      const idx = items.findIndex((i) => i.value === currentParts.modelSpec);
-      if (idx >= 0) selectList.setSelectedIndex(idx);
-    }
+      // Preselect the current base model even when the stored tier has :thinking.
+      if (currentParts.modelSpec) {
+        const idx = items.findIndex((i) => i.value === currentParts.modelSpec);
+        if (idx >= 0) selectList.setSelectedIndex(idx);
+      }
 
-    // Wire up callbacks
-    selectList.onSelect = (item) => done(item.value);
-    selectList.onCancel = () => done(null);
+      // Wire up callbacks
+      selectList.onSelect = (item) => done(item.value);
+      selectList.onCancel = () => done(null);
 
-    container.addChild(selectList);
-    container.addChild(new Spacer(1));
-    container.addChild(
-      new Text(theme.fg("dim", "↑↓ navigate  enter select  esc cancel  · thinking is chosen next"), 1, 0),
-    );
+      container.addChild(selectList);
+      container.addChild(new Spacer(1));
+      container.addChild(
+        new Text(theme.fg("dim", "↑↓ navigate  enter select  esc cancel  · thinking is chosen next"), 1, 0),
+      );
 
-    return {
-      render: (w: number) => container.render(w),
-      invalidate: () => container.invalidate(),
-      handleInput: (data: string) => {
-        selectList.handleInput(data);
-        tui.requestRender();
-      },
-    };
-  });
+      return {
+        render: (w: number) => container.render(w),
+        invalidate: () => container.invalidate(),
+        handleInput: (data: string) => {
+          selectList.handleInput(data);
+          tui.requestRender();
+        },
+      };
+    },
+  );
 
   if (!selectedModel) return null;
 

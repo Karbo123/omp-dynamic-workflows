@@ -533,6 +533,22 @@ export async function runWorkflow<T = unknown>(
   // equivalent to `!options.sharedStore` — used at both choke points below.
   const isTopLevelRun = !options.sharedRuntime;
 
+  /**
+   * `meta.graph` describes THIS frame's agents only. A nested workflow() frame
+   * has its own graph, but its events are reported through the same callbacks
+   * (and land in the same run snapshot) as the parent's. Emitting a child's raw
+   * node id would let it bind to a same-named ancestor node — and a child agent
+   * with no declared graph could still be claimed by Studio's unambiguous-label
+   * fallback. Prefix every nested reference with this frame's own run id: it
+   * cannot match an ancestor node, and a non-null value opts the child out of
+   * the label fallback. A graphless nested agent gets the frame prefix alone so
+   * it is never label-matched to an ancestor either.
+   */
+  const scopedGraphId = (graphId: string | undefined): string | undefined => {
+    if (isTopLevelRun) return graphId;
+    return `${runId}/${graphId ?? ""}`;
+  };
+
   // One store instance per run; nested workflow() calls inherit the parent's store
   // so all agents across nesting levels share the same key-value space.
   const store: SharedStore = options.sharedStore ?? new SharedStore();
@@ -629,6 +645,9 @@ export async function runWorkflow<T = unknown>(
     if (graphId && meta.graph && !graphNodeIds.has(graphId)) {
       log(`agent "${agentOptions.label?.trim() ?? graphId}" graph id "${graphId}" is not declared in meta.graph`);
     }
+    // Presentation-facing id: raw for this (top-level) frame's own graph,
+    // frame-scoped for a nested frame's agents — see scopedGraphId().
+    const eventGraphId = scopedGraphId(graphId);
 
     // Per-phase soft sub-budget gate: a noisy phase can exhaust its own ceiling
     // without touching the run's overall budget. Soft (spent accrues post-agent),
@@ -711,12 +730,19 @@ export async function runWorkflow<T = unknown>(
     const hashMatches = cached != null && cached.hash === callHash;
     const cachedEmptyOutput = hashMatches && isEmptyTextAgentResult(cached.result, agentOptions.schema);
     if (hashMatches && !cachedEmptyOutput && callIndex < state.firstMiss) {
-      options.onAgentStart?.({ id: deltaKey, label, phase: assignedPhase, graphId, prompt, model: displayModel });
+      options.onAgentStart?.({
+        id: deltaKey,
+        label,
+        phase: assignedPhase,
+        graphId: eventGraphId,
+        prompt,
+        model: displayModel,
+      });
       options.onAgentEnd?.({
         id: deltaKey,
         label,
         phase: assignedPhase,
-        graphId,
+        graphId: eventGraphId,
         result: cached.result,
         tokens: 0,
         model: displayModel,
@@ -736,7 +762,7 @@ export async function runWorkflow<T = unknown>(
       const retryAttempts = normalizeAgentRetries(agentOptions.retries ?? options.agentRetries ?? 0);
       const maxAttempts = retryAttempts + 1;
 
-      options.onAgentStart?.({ id: deltaKey, label, phase: assignedPhase, graphId, prompt, model: displayModel });
+      options.onAgentStart?.({ id: deltaKey, label, phase: assignedPhase, graphId: eventGraphId, prompt, model: displayModel });
 
       // Optional per-agent worktree isolation (deterministic name -> stable resume keys).
       // Precedence: explicit call-site isolation > agentDef isolation.
@@ -872,7 +898,7 @@ export async function runWorkflow<T = unknown>(
               id: deltaKey,
               label,
               phase: assignedPhase,
-              graphId,
+              graphId: eventGraphId,
               result,
               tokens,
               tokenUsage: usage,
@@ -914,7 +940,7 @@ export async function runWorkflow<T = unknown>(
               id: deltaKey,
               label,
               phase: assignedPhase,
-              graphId,
+              graphId: eventGraphId,
               result: null,
               tokens,
               tokenUsage: usage,
@@ -1545,6 +1571,12 @@ function validateGraph(graph: unknown): asserts graph is WorkflowGraphSpec {
     if (!node || typeof node !== "object") throw new Error("each meta.graph node must be an object");
     if (typeof node.id !== "string" || node.id.trim() === "") {
       throw new Error("each meta.graph node needs a non-empty id");
+    }
+    // Node ids are matched exactly by agent({ graph }) and by Studio's graph
+    // view. A padded declaration can never match the trimmed call-site id, so
+    // reject the declaration instead of silently storing an unreachable node.
+    if (node.id !== node.id.trim()) {
+      throw new Error(`meta.graph node id must not have surrounding whitespace: ${JSON.stringify(node.id)}`);
     }
     if (ids.has(node.id)) throw new Error(`duplicate meta.graph node id: ${node.id}`);
     ids.add(node.id);

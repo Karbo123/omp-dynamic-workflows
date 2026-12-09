@@ -73,13 +73,15 @@ Studio 用虚线绘制。没有 `graphId` 的 agent 会退化为按唯一 label 
 OMP Studio 的工作流面板位于右侧，入口是子代理按钮左侧的工作流按钮。面板有两个 tab：
 
 - **Graph**：绘制声明的逻辑图；未声明 `meta.graph` 时绘制阶段/agent 概览。点击 agent
-  节点会打开对应会话。
+  节点会打开对应会话。执行图可切换纵向 / 横向布局，「用时」这一行右侧的 Web 控制台
+  按钮打开本插件的控制台。
 - **Sessions**：独立的子智能体下拉选择器和一个完整会话区，因此大量 fan-out 不会变成
   一长串嵌套列表。
 
 Studio 从 `~/.omp/workflows/projects/<cwd-key>/runs`（以及兼容的 `.pi` /
 `PI_CODING_AGENT_DIR` 目录）读取 run record，按 session id 过滤，并在文件正在重写时
-保留最后一次有效快照。
+保留最后一次有效快照。omp 的插件登记里没有启用的 `omp-dynamic-workflows` 时，右上角
+的工作流按钮不出现。
 
 ### 支持的功能
 
@@ -391,10 +393,13 @@ return { ledger, synthesis };
 |---|---|
 | `/workflows web` | 用默认浏览器打开控制台 |
 | `/workflows web url` | 只打印 URL —— 适合 SSH 或粘到另一台机器 |
+| OMP Studio | 工作流面板「执行图」页里的 **Web 控制台** 按钮 |
 | 会话启动 | 打印 `Workflow web console: http://127.0.0.1:<port>/?token=…  (/workflows web to open)` |
 | `"web": { "open": true }` | 每次会话启动自动开浏览器 |
 
-URL 携带**进程级** token，每次启动都变，且无法从磁盘恢复 —— 启动提示滚走之后，`/workflows web` 是唯一的回路。
+URL 携带**进程级** token，每次启动都变。进程会把它写进
+`~/.omp/workflows/projects/<cwd-key>/web/` 下按会话区分的文件，供 OMP Studio 使用；
+TUI 里启动提示滚走之后仍然用 `/workflows web`。
 自动打开默认关闭：在每个仓库的每次 `omp` 都弹浏览器是骚扰，在 SSH 下更是错的（opener 会检测
 `SSH_CONNECTION`/无 `DISPLAY`，并提示你改用 URL）。
 

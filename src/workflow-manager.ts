@@ -48,6 +48,15 @@ export interface ManagedRun {
    */
   background: boolean;
   /**
+   * The pi session that owns this run, frozen when the run starts (or restored
+   * from the persisted record on resume). Deliberately NEVER re-read from the
+   * manager's current `sessionId` on later writes: switching the manager to
+   * another session (session_start after an in-process replacement) must not
+   * re-home an in-flight run's history, and a resumed run belongs to the session
+   * that created it — not whichever session happens to call resume().
+   */
+  sessionId?: string;
+  /**
    * Auto-resume eligibility for this run (see ExecOptions.autoResume). Set once
    * at creation and carried through resume() so it survives pause/resume cycles.
    * Undefined means eligible (default-on); false opts out.
@@ -467,6 +476,8 @@ export class WorkflowManager extends EventEmitter {
       args,
       journal: [],
       background: true,
+      // Frozen for this run's lifetime — see ManagedRun.sessionId.
+      sessionId: this.sessionId,
       lease,
       autoResume: exec.autoResume,
       // Resolve the budget once at start and freeze it on the run (see
@@ -494,7 +505,7 @@ export class WorkflowManager extends EventEmitter {
         script,
         graph: managed.graph,
         args,
-        sessionId: this.sessionId,
+        sessionId: managed.sessionId,
         status: "running",
         phases: managed.snapshot.phases,
         agents: [],
@@ -584,6 +595,7 @@ export class WorkflowManager extends EventEmitter {
       args,
       journal: [],
       background: false,
+      sessionId: this.sessionId,
       agentTimestamps: new Map(),
       agentsById: new Map(),
     };
@@ -702,6 +714,7 @@ export class WorkflowManager extends EventEmitter {
         },
         onLog: (message) => {
           managed.snapshot.logs.push(message);
+          this.schedulePersist(managed);
           this.emitLive(managed, "log", { runId: managed.runId, message });
           progress();
         },
@@ -710,6 +723,9 @@ export class WorkflowManager extends EventEmitter {
           if (!managed.snapshot.phases.includes(title)) {
             managed.snapshot.phases.push(title);
           }
+          // Studio's run record exposes currentPhase/phases; write it now
+          // (throttled) rather than only at the next agent completion.
+          this.schedulePersist(managed);
           this.emitLive(managed, "phase", { runId: managed.runId, title });
           progress();
         },
@@ -733,6 +749,9 @@ export class WorkflowManager extends EventEmitter {
           // Real per-agent start time, captured the moment the agent actually
           // starts (not the run's startedAt) — see agentTimestamps.
           managed.agentTimestamps.set(id, { startedAt: new Date().toISOString() });
+          // A running row (label/prompt/model, live usage, history) is exactly
+          // what Studio's watcher needs before any result exists.
+          this.schedulePersist(managed);
           this.emitLive(managed, "agentStart", { runId: managed.runId, ...event });
           progress();
         },
@@ -769,6 +788,9 @@ export class WorkflowManager extends EventEmitter {
           // is a no-op add here, matching the "already historically spent, don't
           // double-count" semantics of journal replay.
           this.accumulateTokenUsage(managed, event.tokens ?? 0, event.tokenUsage);
+          // Keep the completed row/result/token figure fresh; the terminal
+          // status is still flushed immediately by the run-end persistRun().
+          this.schedulePersist(managed);
           this.emitLive(managed, "agentEnd", { runId: managed.runId, ...event });
           progress();
         },
@@ -776,6 +798,9 @@ export class WorkflowManager extends EventEmitter {
           const agent = managed.agentsById.get(event.id);
           if (agent) {
             agent.history = event.history;
+            // The compacted transcript can arrive while the agent is still
+            // running; Studio only shows it if it reaches the record first.
+            this.schedulePersist(managed);
           }
           this.emitLive(managed, "agentHistory", { runId: managed.runId, agentId: agent?.id, ...event });
           progress();
@@ -789,11 +814,15 @@ export class WorkflowManager extends EventEmitter {
           // never double-count against the persisted total or the token budget.
           agent.tokenUsage = event.tokenUsage;
           agent.tokens = event.tokenUsage.total;
+          // Live tick only for display/persistence — the authoritative final
+          // figure still lands via onAgentEnd and the terminal flush.
+          this.schedulePersist(managed);
           this.emitLive(managed, "agentUsage", { runId: managed.runId, agentId: agent.id, ...event });
           progress();
         },
         onTokenUsage: (usage) => {
           managed.snapshot.tokenUsage = usage;
+          this.schedulePersist(managed);
           this.emitLive(managed, "tokenUsage", { runId: managed.runId, usage });
           progress();
         },
@@ -994,15 +1023,30 @@ export class WorkflowManager extends EventEmitter {
   /** Trailing-edge throttle window for high-frequency progress persists (see schedulePersist). */
   private static readonly PERSIST_THROTTLE_MS = 400;
 
-  /** Pending trailing-edge persist timers for high-frequency progress events, keyed by runId. */
-  private persistTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /**
+   * Pending trailing-edge persist timers for high-frequency progress events,
+   * keyed by runId. The ManagedRun generation is stored alongside the timer so
+   * a superseded execution can never suppress (by owning the only timer for the
+   * id) the scheduling of a newer execution's write (see schedulePersist).
+   */
+  private persistTimers = new Map<string, { timer: NodeJS.Timeout; managed: ManagedRun }>();
 
   /**
-   * Coalesce rapid progress persists (currently: onAgentJournal, which fires
-   * once per completed agent and can burst under concurrency) to at most one
-   * disk write per PERSIST_THROTTLE_MS (trailing edge) instead of one write
-   * per tick — persistRun() does a full JSON.stringify of the run plus up to
-   * 3 sync writes, so firing it once per agent in a long run is O(N^2).
+   * Coalesce rapid progress persists to at most one disk write per
+   * PERSIST_THROTTLE_MS (trailing edge) instead of one write per tick —
+   * persistRun() does a full JSON.stringify of the run plus sync writes, so
+   * firing it once per agent/log/history tick in a long run would be O(N^2).
+   * Progress producers include onAgentJournal, onPhase, onAgentStart/End,
+   * onAgentHistory/Usage and onLog, so Studio's disk watcher sees the running
+   * agent fleet, current phase, histories and live token figures BEFORE the
+   * run's result exists.
+   *
+   * Generation gating: the timer belongs to the exact ManagedRun that
+   * scheduled it. A deferral from a superseded execution writes nothing
+   * (writeRunToDisk's isCurrent() guard) and is replaced, not inherited, by a
+   * newer execution for the same runId; the callback also re-checks that it
+   * still owns the map entry before deleting it. A trailing write therefore
+   * can never suppress or clobber the current generation's state.
    *
    * Lifecycle-critical writes (status transitions, run end, pause/resume/stop)
    * must NOT use this — call persistRun() directly, which flushes (and cancels)
@@ -1010,14 +1054,28 @@ export class WorkflowManager extends EventEmitter {
    * resurrect, a terminal state.
    */
   private schedulePersist(managed: ManagedRun): void {
-    if (this.persistTimers.has(managed.runId)) return; // already scheduled; the trailing write reads live state
+    // A superseded execution's progress must not create work for a runId whose
+    // current generation it no longer is.
+    if (!this.isCurrent(managed)) return;
+    const existing = this.persistTimers.get(managed.runId);
+    if (existing) {
+      // Same generation: the trailing write will read its live state, so the
+      // existing timer already covers this tick. A different generation is a
+      // stale deferral (it would no-op); replace it so the current run's
+      // progress is not delayed by up to a full throttle window.
+      if (existing.managed === managed) return;
+      clearTimeout(existing.timer);
+      this.persistTimers.delete(managed.runId);
+    }
     const timer = setTimeout(() => {
+      const current = this.persistTimers.get(managed.runId);
+      if (current?.timer !== timer) return; // replaced or flushed by a newer generation
       this.persistTimers.delete(managed.runId);
       this.writeRunToDisk(managed);
     }, WorkflowManager.PERSIST_THROTTLE_MS);
     // A pending progress persist should never keep the process alive on its own.
     timer.unref?.();
-    this.persistTimers.set(managed.runId, timer);
+    this.persistTimers.set(managed.runId, { timer, managed });
   }
 
   /**
@@ -1035,9 +1093,9 @@ export class WorkflowManager extends EventEmitter {
     // belt-and-suspenders early-out specifically for the timer-clearing side
     // effect, which writeRunToDisk() alone wouldn't prevent.
     if (!this.isCurrent(managed)) return;
-    const timer = this.persistTimers.get(managed.runId);
-    if (timer) {
-      clearTimeout(timer);
+    const pending = this.persistTimers.get(managed.runId);
+    if (pending) {
+      clearTimeout(pending.timer);
       this.persistTimers.delete(managed.runId);
     }
     this.writeRunToDisk(managed);
@@ -1053,94 +1111,99 @@ export class WorkflowManager extends EventEmitter {
     // in-progress/completed state with this stale one's.
     //
     // This check is redundant with persistRun()'s own early-return for every
-    // CURRENT call site — it earns its keep solely for schedulePersist()'s
-    // deferred setTimeout callback, the one path into this method that skips
-    // persistRun() entirely. That callback only fires from onAgentJournal, and
-    // onAgentJournal only fires for a call that got PAST agent()'s
-    // throwIfAborted() check (see workflow.ts) — which, since run-fatal abort
-    // (SharedRuntime.runFatalController) now seals every top-level run's
-    // shared runtime the instant any error escapes it uncaught, means a
-    // genuinely superseded-but-never-aborted execution (the only kind that
-    // could previously still journal a stray call after resume() replaced it)
-    // is structurally impossible to construct anymore — see the "unreachable
-    // defense-in-depth (#2)" test in workflow-manager.test.ts for the worked
-    // example and its own note. This check is KEPT anyway: it costs nothing,
-    // and removing it would silently reopen a stale-write path the moment any
-    // future change (e.g. a new way to journal without throwIfAborted()'s
-    // gate) reintroduces a producer for it.
+    // CURRENT call site — it earns its keep for schedulePersist()'s deferred
+    // setTimeout callback, the one path into this method that skips
+    // persistRun() entirely. That callback can fire long after resume()
+    // replaced or deleteRun() removed this ManagedRun; writing then would
+    // resurrect a torn-down run's file, or clobber the newer generation's
+    // in-progress/completed state. The check is KEPT at this choke point (not
+    // just in the scheduler) so every future deferred producer is covered.
     if (!this.isCurrent(managed)) return;
     try {
-      // Resumable states need their journal; completed/aborted states need rich
-      // agent details. Persist exactly one full copy of each agent result instead
-      // of writing it to both agents[].result and journal[].result.
-      const keepsResumeJournal = managed.status !== "completed" && managed.status !== "aborted";
-      this.persistence.save({
-        runId: managed.runId,
-        workflowName: managed.snapshot.name,
-        // Persist the real script + journal so the run can be resumed. Runs live
-        // in workflow run storage — protect via directory permissions, not blanking.
-        script: managed.script,
-        graph: managed.graph,
-        args: managed.args,
-        sessionId: this.sessionId,
-        journal: keepsResumeJournal ? managed.journal : undefined,
-        status: managed.status,
-        // Persisted every write (not just at pause) so a stale read during the
-        // "paused" event race (see UsageLimitScheduler) is still correct — this
-        // is fixed at run-start and doesn't change over the run's lifetime.
-        autoResume: managed.autoResume,
-        // Start-time execution context, re-read by resume() (see ManagedRun).
-        tokenBudget: managed.tokenBudget,
-        toolset: managed.toolset,
-        maxAgents: managed.maxAgents,
-        agentTimeoutMs: managed.agentTimeoutMs,
-        concurrency: managed.concurrency,
-        agentRetries: managed.agentRetries,
-        // Why a usage-limit pause happened, so the navigator / a future cold start
-        // can show it and (eventually) re-arm resume after the budget refills.
-        pauseReason: managed.status === "paused" && isProviderUsageLimit(managed.error) ? "usage_limit" : undefined,
-        resetHint:
-          managed.status === "paused" && isProviderUsageLimit(managed.error) ? managed.error.resetHint : undefined,
-        phases: managed.snapshot.phases,
-        currentPhase: managed.snapshot.currentPhase,
-        // Real per-agent timestamps only (see agentTimestamps) — never the run's
-        // own startedAt or "now" stamped onto every agent on every write. A
-        // still-running agent is persisted with no endedAt.
-        agents: managed.snapshot.agents.map((a) => {
-          const { result, ...summary } = a;
-          const ts = managed.agentTimestamps.get(a.id);
-          return {
-            ...summary,
-            // Live runs keep the rich value in memory. Cold resumable runs use
-            // the journal and retain resultPreview until replay reconstructs it.
-            ...(keepsResumeJournal || result === undefined ? {} : { result }),
-            startedAt: ts?.startedAt,
-            endedAt: ts?.endedAt,
-          };
-        }),
-        logs: managed.snapshot.logs,
-        result: managed.result?.result,
-        tokenUsage: managed.snapshot.tokenUsage
-          ? {
-              input: managed.snapshot.tokenUsage.input,
-              output: managed.snapshot.tokenUsage.output,
-              total: managed.snapshot.tokenUsage.total,
-              cost: managed.snapshot.tokenUsage.cost,
-              cacheRead: managed.snapshot.tokenUsage.cacheRead,
-              cacheWrite: managed.snapshot.tokenUsage.cacheWrite,
-            }
-          : undefined,
-        startedAt: managed.startedAt.toISOString(),
-        updatedAt: new Date().toISOString(),
-        completedAt: managed.status === "completed" ? new Date().toISOString() : undefined,
-        durationMs: managed.result?.durationMs,
-      });
+      this.persistence.save(this.toPersistedState(managed));
     } catch (err) {
       // Persistence is best-effort: the run is still healthy in memory.
       // Log so an operator debugging state-loss has a lead, but never crash
       // the workflow over a disk-full situation.
       console.warn("[workflow-manager] Persist run failed:", err);
     }
+  }
+
+  /**
+   * Build the exact on-disk record for `managed`. Shared by writeRunToDisk()
+   * and listRuns() so the live/in-memory view (filtered by the run's frozen
+   * session owner, exactly like the persisted view) is shaped identically to
+   * what a write would store — no second, drifting serialization.
+   */
+  private toPersistedState(managed: ManagedRun): PersistedRunState {
+    // Resumable states need their journal; completed/aborted states need rich
+    // agent details. Persist exactly one full copy of each agent result instead
+    // of writing it to both agents[].result and journal[].result.
+    const keepsResumeJournal = managed.status !== "completed" && managed.status !== "aborted";
+    return {
+      runId: managed.runId,
+      workflowName: managed.snapshot.name,
+      // Persist the real script + journal so the run can be resumed. Runs live
+      // in workflow run storage — protect via directory permissions, not blanking.
+      script: managed.script,
+      graph: managed.graph,
+      args: managed.args,
+      // Always the run's frozen owner — never this.sessionId. A mid-flight
+      // setSessionId() (session replacement) must not re-home its record;
+      // only a future explicit adoption API could do that.
+      sessionId: managed.sessionId,
+      journal: keepsResumeJournal ? managed.journal : undefined,
+      status: managed.status,
+      // Persisted every write (not just at pause) so a stale read during the
+      // "paused" event race (see UsageLimitScheduler) is still correct — this
+      // is fixed at run-start and doesn't change over the run's lifetime.
+      autoResume: managed.autoResume,
+      // Start-time execution context, re-read by resume() (see ManagedRun).
+      tokenBudget: managed.tokenBudget,
+      toolset: managed.toolset,
+      maxAgents: managed.maxAgents,
+      agentTimeoutMs: managed.agentTimeoutMs,
+      concurrency: managed.concurrency,
+      agentRetries: managed.agentRetries,
+      // Why a usage-limit pause happened, so the navigator / a future cold start
+      // can show it and (eventually) re-arm resume after the budget refills.
+      pauseReason: managed.status === "paused" && isProviderUsageLimit(managed.error) ? "usage_limit" : undefined,
+      resetHint:
+        managed.status === "paused" && isProviderUsageLimit(managed.error) ? managed.error.resetHint : undefined,
+      phases: managed.snapshot.phases,
+      currentPhase: managed.snapshot.currentPhase,
+      // Real per-agent timestamps only (see agentTimestamps) — never the run's
+      // own startedAt or "now" stamped onto every agent on every write. A
+      // still-running agent is persisted with no endedAt.
+      agents: managed.snapshot.agents.map((a) => {
+        const { result, ...summary } = a;
+        const ts = managed.agentTimestamps.get(a.id);
+        return {
+          ...summary,
+          // Live runs keep the rich value in memory. Cold resumable runs use
+          // the journal and retain resultPreview until replay reconstructs it.
+          ...(keepsResumeJournal || result === undefined ? {} : { result }),
+          startedAt: ts?.startedAt,
+          endedAt: ts?.endedAt,
+        };
+      }),
+      logs: managed.snapshot.logs,
+      result: managed.result?.result,
+      tokenUsage: managed.snapshot.tokenUsage
+        ? {
+            input: managed.snapshot.tokenUsage.input,
+            output: managed.snapshot.tokenUsage.output,
+            total: managed.snapshot.tokenUsage.total,
+            cost: managed.snapshot.tokenUsage.cost,
+            cacheRead: managed.snapshot.tokenUsage.cacheRead,
+            cacheWrite: managed.snapshot.tokenUsage.cacheWrite,
+          }
+        : undefined,
+      startedAt: managed.startedAt.toISOString(),
+      updatedAt: new Date().toISOString(),
+      completedAt: managed.status === "completed" ? new Date().toISOString() : undefined,
+      durationMs: managed.result?.durationMs,
+    };
   }
 
   /**
@@ -1181,12 +1244,18 @@ export class WorkflowManager extends EventEmitter {
 
     const persisted = this.persistence.load(runId);
     if (!persisted?.script || persisted.status === "completed" || persisted.status === "aborted") return false;
-    const lease = this.persistence.acquireRunLease(runId);
-    if (!lease) return false;
 
     // Use the edited script when supplied, else the persisted one (backward-compat).
     const script = opts?.script ?? persisted.script;
     const args = opts?.args !== undefined ? opts.args : persisted.args;
+    // Validate the CHOSEN script before taking the cross-process lease. The
+    // graph contract (and everything else runWorkflow will execute) comes from
+    // this script, so a malformed edited script must fail here — while the run
+    // is still exactly as persisted — instead of leaking a lease and leaving a
+    // phantom "running" run that only rejects later inside executeRun().
+    const parsed = parseWorkflowScript(script);
+    const lease = this.persistence.acquireRunLease(runId);
+    if (!lease) return false;
 
     // Normalize the persisted total-at-pause once: PersistedRunState.tokenUsage
     // has optional cost/cacheRead/cacheWrite (legacy runs may lack them), but
@@ -1226,10 +1295,17 @@ export class WorkflowManager extends EventEmitter {
       // The (possibly edited) script + args become the run's own — persistRun()
       // writes them below, so a later resume of this run sees the edited script.
       script,
-      graph: persisted.graph ?? parseWorkflowScript(script).meta.graph,
+      // Derive the graph from the CHOSEN script, never from the persisted
+      // record: an edited resume must replace (or remove) the stale graph it is
+      // replacing, and the parsed contract is authoritative for what will run.
+      graph: parsed.meta.graph,
       args,
       journal: persisted.journal ?? [],
       background: true,
+      // Prefer the frozen owner on disk; fall back to the manager's current
+      // session only for legacy runs that predate per-run sessionId. Resuming
+      // from another session must not re-home the run's history.
+      sessionId: persisted.sessionId ?? this.sessionId,
       lease,
       // Carry the original opt-out forward across resumes; it's fixed at
       // run-start and persistRun() re-persists it on every subsequent write.
@@ -1373,13 +1449,30 @@ export class WorkflowManager extends EventEmitter {
    * List all runs (active + persisted).
    */
   /**
-   * Runs for the navigator/task panel. Once bound to a session (setSessionId), only
-   * that session's runs are returned — runs from other sessions stay on disk and
-   * reappear when you switch back. Unbound (tests/legacy) returns everything.
+   * Runs for the navigator/task panel. Once bound to a session (setSessionId),
+   * only that session's runs are returned — runs from other sessions stay on
+   * disk and reappear when you switch back. Unbound (tests/legacy) returns
+   * everything.
+   *
+   * Live rows are merged only when the persisted list has no row for them (or
+   * its frozen owner differs): a normal run's disk row is at most one progress
+   * throttle old, and its live snapshot is already read separately by the UI,
+   * so rebuilding every live row on each poll would copy agents for no gain.
+   * Either way the merged/kept row is filtered by the SAME frozen owner: a run
+   * belongs to the session that started it (ManagedRun.sessionId), not to
+   * whichever session the manager is currently bound to.
    */
   listRuns(): PersistedRunState[] {
-    const all = this.persistence.list();
-    return this.sessionId ? all.filter((r) => r.sessionId === this.sessionId) : all;
+    const byRunId = new Map(this.persistence.list().map((run) => [run.runId, run] as const));
+    for (const managed of this.runs.values()) {
+      if (this.sessionId && managed.sessionId !== this.sessionId) continue;
+      const persisted = byRunId.get(managed.runId);
+      if (persisted && persisted.sessionId === managed.sessionId) continue;
+      byRunId.set(managed.runId, this.toPersistedState(managed));
+    }
+    const all = [...byRunId.values()];
+    const visible = this.sessionId ? all.filter((r) => r.sessionId === this.sessionId) : all;
+    return visible.sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
   }
 
   /** All persisted runs regardless of session (used by cross-session recovery). */
@@ -1422,9 +1515,9 @@ export class WorkflowManager extends EventEmitter {
     this.runs.delete(runId);
     // Cancel any pending throttled write so a deferred persist can't fire after
     // deletion and resurrect the run's file on disk.
-    const timer = this.persistTimers.get(runId);
-    if (timer) {
-      clearTimeout(timer);
+    const pending = this.persistTimers.get(runId);
+    if (pending) {
+      clearTimeout(pending.timer);
       this.persistTimers.delete(runId);
     }
     return this.persistence.delete(runId);

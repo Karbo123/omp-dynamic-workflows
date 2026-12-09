@@ -131,4 +131,15 @@ describe("workflow graph metadata", () => {
     const dangling = script.replace('{ from: "scan", to: "gate", label: "next" }', '{ from: "scan", to: "missing" }');
     expect(() => parseWorkflowScript(dangling)).toThrow(/edge to unknown node/);
   });
+
+  test("rejects padded graph node ids instead of storing unreachable nodes", () => {
+    const paddedNode = script.replace(
+      '{ id: "gate", label: "Enough?", kind: "decision" }',
+      '{ id: " gate ", label: "Enough?", kind: "decision" }',
+    );
+    expect(() => parseWorkflowScript(paddedNode)).toThrow(/surrounding whitespace/);
+    // A padded edge endpoint can never name the (rejected) padded node either.
+    const paddedEdge = script.replace('{ from: "scan", to: "gate"', '{ from: " scan ", to: "gate"');
+    expect(() => parseWorkflowScript(paddedEdge)).toThrow(/edge from unknown node/);
+  });
 });

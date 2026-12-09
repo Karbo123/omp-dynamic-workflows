@@ -7,8 +7,9 @@
  */
 
 import { join } from "node:path";
-import type { ExtensionAPI, ExtensionUIContext, Theme } from "./omp-api.js";
-import { type Component, type TUI, truncateToWidth, visibleWidth } from "./pi-tui-compat.js";
+import type { ExtensionAPI, ExtensionUIContext } from "./omp-api.js";
+import { type Component, truncateToWidth, visibleWidth } from "./pi-tui-compat.js";
+import { type CompatTheme, symbolPreset } from "./omp-theme.js";
 import {
   aggregateAgentUsage,
   fmtCost,
@@ -53,6 +54,11 @@ export interface TaskPanelOptions {
    * restart. Omitted in tests / minimal hosts → always compact.
    */
   loadSettings?: () => WorkflowSettings;
+}
+
+/** The OMP ≤18 TUI / OMP 19 ExtensionUiHost surface the widget uses. */
+interface TaskPanelHost {
+  requestRender(): void;
 }
 
 /** Default cap on the JSON-dump fallback in a delivered result summary. Overridable
@@ -282,11 +288,6 @@ export function spinnerFrame(now: number, ascii = false): string {
   return frames[Math.floor(now / SPINNER_FRAME_MS) % frames.length];
 }
 
-/** Themes may drop Unicode entirely; keep the panel legible when they do. */
-function isAscii(theme: Theme): boolean {
-  return theme.getSymbolPreset?.() === "ascii";
-}
-
 /** Elapsed wall time, Claude-style: 45s, 2m14s, 1h03m. */
 export function fmtElapsed(ms: number): string {
   if (!Number.isFinite(ms) || ms < 0) return "";
@@ -302,12 +303,12 @@ export function fmtElapsed(ms: number): string {
  * the shape Claude Code uses for its own working indicator (spinner, what it is
  * doing, elapsed, tokens) instead of a titled list.
  */
-export function renderPanel(manager: WorkflowManager, theme: Theme, width?: number, now = Date.now()): string[] {
+export function renderPanel(manager: WorkflowManager, theme: CompatTheme, width?: number, now = Date.now()): string[] {
   const all = manager.listRuns();
   const active = all.filter((r) => r.status === "running" || r.status === "paused");
   if (!active.length) return [];
   const dim = (t: string) => theme.fg("dim", t);
-  const ascii = isAscii(theme);
+  const ascii = symbolPreset(theme) === "ascii";
   const spinner = spinnerFrame(now, ascii);
   const rows = active.map((r) => {
     const live = manager.getRun(r.runId);
@@ -392,7 +393,7 @@ function renderRunBody(
   snap: WorkflowSnapshot,
   agents: WorkflowAgentSnapshot[],
   maxAgents: number,
-  theme: Theme,
+  theme: CompatTheme,
 ): string[] {
   const dim = (t: string) => theme.fg("dim", t);
   const lines: string[] = [];
@@ -446,7 +447,7 @@ function renderRunBody(
  */
 export function renderPanelDetailed(
   manager: WorkflowManager,
-  theme: Theme,
+  theme: CompatTheme,
   width: number | undefined,
   maxAgents: number,
   now: number,
@@ -455,7 +456,7 @@ export function renderPanelDetailed(
   const active = all.filter((r) => r.status === "running" || r.status === "paused");
   if (!active.length) return [];
   const dim = (t: string) => theme.fg("dim", t);
-  const ascii = isAscii(theme);
+  const ascii = symbolPreset(theme) === "ascii";
   const spinner = spinnerFrame(now, ascii);
   const out: string[] = [];
 
@@ -537,7 +538,7 @@ export function installTaskPanel(
 
   ui.setWidget(
     "workflow-tasks",
-    (tui: any, theme: any) => {
+    (tui: TaskPanelHost, theme: CompatTheme) => {
       const onEvent = () => tui.requestRender();
       for (const ev of RUN_EVENTS) manager.on(ev, onEvent);
       const onRunEnd = ({ runId }: { runId: string }) => clearTokenSamples(runId);

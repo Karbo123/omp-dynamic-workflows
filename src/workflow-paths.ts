@@ -56,6 +56,17 @@ export function workflowProjectPaths(cwd: string): WorkflowProjectPaths {
   };
 }
 
+/**
+ * Per-session Studio handoff file advertising the web console: the URL carries
+ * a bearer token that only exists in this process, so OMP Studio can't derive
+ * it. Keyed by session id so two omp processes in one project don't clobber
+ * each other's handle; the reader validates pid + session before using it.
+ */
+export function workflowWebConsolePath(cwd: string, sessionId: string): string {
+  const safe = sessionId.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 128) || "session";
+  return join(workflowProjectPaths(cwd).rootDir, "web", `${safe}.json`);
+}
+
 function sanitizePathSegment(value: string): string {
   const sanitized = value
     .toLowerCase()

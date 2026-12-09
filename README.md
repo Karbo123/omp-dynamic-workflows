@@ -80,13 +80,16 @@ The Studio workflow panel is a right-side panel opened from the workflow button 
 left of the subagents button. It has two tabs:
 
 - **Graph** shows the declared logic graph, or the phase/agent overview when a workflow
-  does not declare `meta.graph`. Clicking an agent node opens its session.
+  does not declare `meta.graph`. Clicking an agent node opens its session. The graph
+  switches between vertical and horizontal layouts, and the Web console button in the
+  stats row opens this plugin's console.
 - **Sessions** has an independent subagent picker and one transcript view, so a large
   fan-out does not turn the panel into a long nested list.
 
 Studio reads the run records from `~/.omp/workflows/projects/<cwd-key>/runs` (and the
 compatible `.pi` / `PI_CODING_AGENT_DIR` locations), filters them by session id, and keeps
-the last good snapshot while a record is being rewritten.
+the last good snapshot while a record is being rewritten. The top-bar workflow button is
+hidden when omp's plugin registry does not list an enabled `omp-dynamic-workflows`.
 
 ### Supported workflow features
 
@@ -415,11 +418,13 @@ The bundle ships with the plugin, so an install needs no build step. After editi
 |---|---|
 | `/workflows web` | opens the console in your default browser |
 | `/workflows web url` | prints the URL only — SSH, or pasting into another machine |
+| OMP Studio | the **Web console** button in the workflow panel's Graph tab |
 | session start | prints `Workflow web console: http://127.0.0.1:<port>/?token=…  (/workflows web to open)` |
 | `"web": { "open": true }` | opens the browser automatically on every session start |
 
-The URL carries a per-process token, so it changes every launch and is not recoverable from
-disk — `/workflows web` is the way back to it after the startup notice scrolls away.
+The URL carries a per-process token, so it changes every launch. The process writes it to a
+per-session handle under `~/.omp/workflows/projects/<cwd-key>/web/` for OMP Studio; the TUI
+still uses `/workflows web` after the startup notice scrolls away.
 Auto-open stays off by default: launching a browser on every `omp` in every repo is hostile,
 and over SSH it is simply wrong (the opener detects `SSH_CONNECTION`/no `DISPLAY` and tells
 you to use the URL instead).
