@@ -184,6 +184,14 @@ export function createWorkflowTool(options: WorkflowToolOptions = {}): ToolDefin
       return normalizeWorkflowToolArgs(args);
     },
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
+      // omp 可以在一个进程里切换会话（恢复 / fork）：session_start 只给出进程启动那一刻的
+      // 会话 id，之后 manager 里那份会过期，run record 的 sessionId 就会指向别的会话，
+      // Studio 的 workflow 面板按会话过滤时看不到这个 run。工具执行时读一次实时 id 纠正它。
+      try {
+        manager.setSessionId(ctx.sessionManager?.getSessionId());
+      } catch {
+        // Host without a session manager: keep the value captured at session_start.
+      }
       // `name` resolves through the same registry the built-in slash commands
       // and saved-workflow commands use (see builtin-workflows.ts /
       // workflow-saved.ts): a project/user saved workflow of that name wins on

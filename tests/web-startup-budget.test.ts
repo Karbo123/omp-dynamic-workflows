@@ -58,6 +58,7 @@ describe("web console startup budget", () => {
       "./builtin-workflows.js",
       "./web-outline.js",
       "./workflow.js",
+      "./workflow-paths.js",
       "./workflow-saved.js",
     ]);
     const unexpected = runtimeImports("src/web-server.ts").filter((path) => !allowed.has(path));
