@@ -5,15 +5,59 @@
  * stable without depending on host-internal config shape.
  */
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { MAX_AGENT_RETRIES, MAX_CONCURRENCY, normalizeKeywordTriggerWord } from "./config.js";
 import { workflowHomeDir, workflowProjectPaths } from "./workflow-paths.js";
+
+/**
+ * How a message can arm "workflows mode":
+ *  - "keyword": only the configured trigger words (the historical behavior).
+ *  - "heuristic": a local, synchronous intent score (no model call).
+ *  - "semantic": a bounded, fast-model JSON classification.
+ *  - "hybrid": keyword first, then heuristic, then semantic.
+ */
+export type WorkflowTriggerMode = "keyword" | "heuristic" | "semantic" | "hybrid";
+
+export interface WorkflowHeuristicTriggerSettings {
+  /** Messages shorter than this are never armed by the heuristic (default 24). */
+  minChars?: number;
+  /** Distinct intent categories required before the heuristic arms (default 2). */
+  minActionSignals?: number;
+}
+
+export interface WorkflowSemanticTriggerSettings {
+  /** Explicit fast-model spec; null/omitted auto-picks the small tier or a light model. */
+  model?: string | null;
+  /** Minimum classifier confidence in [0.1, 0.95] (default 0.65). */
+  threshold?: number;
+  /** Hard bound on the classifier call in ms, [500, 15000] (default 4000). */
+  timeoutMs?: number;
+}
+
+export const DEFAULT_WORKFLOW_TRIGGER_MODE: WorkflowTriggerMode = "keyword";
+export const DEFAULT_HEURISTIC_TRIGGER_SETTINGS: Required<WorkflowHeuristicTriggerSettings> = {
+  minChars: 24,
+  minActionSignals: 2,
+};
+export const DEFAULT_SEMANTIC_TRIGGER_SETTINGS: Required<WorkflowSemanticTriggerSettings> = {
+  model: null,
+  threshold: 0.65,
+  timeoutMs: 4000,
+};
 
 export interface WorkflowSettings {
   keywordTriggerEnabled?: boolean;
   /** Literal keyword that arms workflows mode from interactive input. */
   keywordTriggerWord?: string;
+  /** All literal trigger words. The first word is mirrored onto `keywordTriggerWord`. */
+  keywordTriggerWords?: string[];
+  /** Which trigger paths may arm a turn (default "keyword", the historical behavior). */
+  triggerMode?: WorkflowTriggerMode;
+  /** Local heuristic thresholds used by the "heuristic"/"hybrid" modes. */
+  heuristicTrigger?: WorkflowHeuristicTriggerSettings;
+  /** Fast-model classifier used by the "semantic"/"hybrid" modes. */
+  semanticTrigger?: WorkflowSemanticTriggerSettings;
   defaultAgentTimeoutMs?: number | null;
   /**
    * Default hard token budget applied to runs that don't pass their own
@@ -162,6 +206,7 @@ export function saveWorkflowSettings(
 
   const existing = readObject(path);
   writeFileSync(path, `${JSON.stringify({ ...existing, ...normalizeSettings(settings) }, null, 2)}\n`, "utf-8");
+  settingsFileCache.delete(path);
 }
 
 /** Save a global preference and update an existing project override if one is present. */
@@ -179,11 +224,42 @@ function normalizeOptions(settingsPathOrOptions?: string | WorkflowSettingsOptio
     : (settingsPathOrOptions ?? {});
 }
 
+interface CachedSettingsFile {
+  mtimeMs: number;
+  size: number;
+  value: WorkflowSettings;
+}
+
+/**
+ * Parsed-settings cache keyed by absolute path and validated against the
+ * file's mtime + size. Interactive arming re-reads settings on every keystroke
+ * (`input`) and every turn (`before_agent_start`), so an unchanged file must
+ * not pay a JSON parse; an external write (Studio panel, editor) changes the
+ * mtime and is picked up on the very next hook. `saveWorkflowSettings` also
+ * invalidates its own entry so a same-tick save/load round-trip is correct even
+ * on filesystems with coarse mtime resolution.
+ */
+const settingsFileCache = new Map<string, CachedSettingsFile>();
+
 function readSettings(path: string): WorkflowSettings {
-  if (!existsSync(path)) return {};
+  let stat;
   try {
-    return normalizeSettings(JSON.parse(readFileSync(path, "utf-8")));
+    stat = statSync(path);
   } catch {
+    settingsFileCache.delete(path);
+    return {};
+  }
+  if (!stat.isFile()) return {};
+  const cached = settingsFileCache.get(path);
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+    return cached.value;
+  }
+  try {
+    const value = normalizeSettings(JSON.parse(readFileSync(path, "utf-8")));
+    settingsFileCache.set(path, { mtimeMs: stat.mtimeMs, size: stat.size, value });
+    return value;
+  } catch {
+    settingsFileCache.delete(path);
     return {};
   }
 }
@@ -196,7 +272,21 @@ function normalizeSettings(value: unknown): WorkflowSettings {
     settings.keywordTriggerEnabled = raw.keywordTriggerEnabled;
   }
   const keywordTriggerWord = normalizeKeywordTriggerWord(raw.keywordTriggerWord);
-  if (keywordTriggerWord !== undefined) settings.keywordTriggerWord = keywordTriggerWord;
+  const keywordTriggerWords = normalizeTriggerWords(raw.keywordTriggerWords);
+  if (keywordTriggerWords) {
+    // The first word is mirrored onto the legacy singular field so older
+    // readers (and older omp builds) keep arming on the same token.
+    settings.keywordTriggerWords = keywordTriggerWords;
+    settings.keywordTriggerWord = keywordTriggerWords[0];
+  } else if (keywordTriggerWord !== undefined) {
+    settings.keywordTriggerWord = keywordTriggerWord;
+    settings.keywordTriggerWords = [keywordTriggerWord];
+  }
+  if (isTriggerMode(raw.triggerMode)) settings.triggerMode = raw.triggerMode;
+  const heuristicTrigger = normalizeHeuristicTrigger(raw.heuristicTrigger);
+  if (heuristicTrigger) settings.heuristicTrigger = heuristicTrigger;
+  const semanticTrigger = normalizeSemanticTrigger(raw.semanticTrigger);
+  if (semanticTrigger) settings.semanticTrigger = semanticTrigger;
   if (raw.defaultAgentTimeoutMs === null) {
     settings.defaultAgentTimeoutMs = null;
   } else if (
@@ -240,6 +330,56 @@ function normalizeSettings(value: unknown): WorkflowSettings {
   return settings;
 }
 
+function isTriggerMode(value: unknown): value is WorkflowTriggerMode {
+  return value === "keyword" || value === "heuristic" || value === "semantic" || value === "hybrid";
+}
+
+function normalizeTriggerWords(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const words: string[] = [];
+  const seen = new Set<string>();
+  for (const candidate of value) {
+    const word = normalizeKeywordTriggerWord(candidate);
+    if (!word) continue;
+    const key = word.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    words.push(word);
+    // A pathological list would make every keystroke test hundreds of regexes.
+    if (words.length >= 32) break;
+  }
+  return words.length > 0 ? words : undefined;
+}
+
+function normalizeHeuristicTrigger(value: unknown): WorkflowHeuristicTriggerSettings | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const raw = value as Record<string, unknown>;
+  const trigger: WorkflowHeuristicTriggerSettings = {};
+  const minChars = clampNumber(raw.minChars, 1, 2000);
+  if (minChars !== undefined) trigger.minChars = minChars;
+  const minActionSignals = clampNumber(raw.minActionSignals, 1, 10);
+  if (minActionSignals !== undefined) trigger.minActionSignals = minActionSignals;
+  return Object.keys(trigger).length > 0 ? trigger : undefined;
+}
+
+function normalizeSemanticTrigger(value: unknown): WorkflowSemanticTriggerSettings | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const raw = value as Record<string, unknown>;
+  const trigger: WorkflowSemanticTriggerSettings = {};
+  if (raw.model === null) {
+    trigger.model = null;
+  } else if (typeof raw.model === "string") {
+    const model = raw.model.trim();
+    trigger.model = model.length > 0 ? model : null;
+  }
+  if (typeof raw.threshold === "number" && Number.isFinite(raw.threshold)) {
+    trigger.threshold = Math.min(0.95, Math.max(0.1, raw.threshold));
+  }
+  const timeoutMs = clampNumber(raw.timeoutMs, 500, 15_000);
+  if (timeoutMs !== undefined) trigger.timeoutMs = timeoutMs;
+  return Object.keys(trigger).length > 0 ? trigger : undefined;
+}
+
 function normalizeWebSettings(value: unknown): WorkflowSettings["web"] | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
   const raw = value as Record<string, unknown>;
@@ -255,6 +395,12 @@ function normalizeWebSettings(value: unknown): WorkflowSettings["web"] | undefin
 function normalizeInteger(value: unknown, min: number, max: number): number | undefined {
   if (typeof value !== "number" || !Number.isFinite(value) || value < min) return undefined;
   return Math.min(max, Math.floor(value));
+}
+
+/** Clamp (rather than reject) numeric trigger settings to their documented range. */
+function clampNumber(value: unknown, min: number, max: number): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value)) return undefined;
+  return Math.min(max, Math.max(min, Math.floor(value)));
 }
 
 function readObject(path: string): Record<string, unknown> {

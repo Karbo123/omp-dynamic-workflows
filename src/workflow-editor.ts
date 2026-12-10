@@ -25,58 +25,51 @@ import {
 import {
   loadWorkflowSettings,
   saveWorkflowSettings,
+  type WorkflowHeuristicTriggerSettings,
+  type WorkflowSemanticTriggerSettings,
   type WorkflowSettings,
   type WorkflowSettingsStore,
+  type WorkflowTriggerMode,
 } from "./workflow-settings.js";
+import {
+  classifySemanticWorkflowIntent,
+  matchesKeywordTriggers,
+  resolveHeuristicSettings,
+  resolveSemanticSettings,
+  resolveTriggerMode,
+  resolveTriggerWords,
+  scoreHeuristicWorkflowIntent,
+  type SemanticCompletion,
+} from "./workflow-trigger.js";
 
-// A keyword trigger is a configured literal term. All trigger words use token
-// boundaries so slash commands, paths, and identifier-like text stay untouched.
-// The default `workflow` trigger additionally supports the plural `workflows`.
-function escapeRegExp(text: string): string {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-function triggerSource(triggerWord: string): string {
-  const escaped = escapeRegExp(triggerWord);
-  const plural =
-    triggerWord.toLowerCase() === DEFAULT_KEYWORD_TRIGGER_WORD ? "s?" : "";
-  return `(?<![/\\p{ID_Continue}$-])(?<!\\\\)${escaped}${plural}(?![/\\p{ID_Continue}$-])(?!\\\\)`;
-}
-
-function triggerRegex(
-  triggerWord = DEFAULT_KEYWORD_TRIGGER_WORD,
-  flags = "iu",
-  atEnd = false,
-): RegExp {
-  const word =
-    normalizeKeywordTriggerWord(triggerWord) ?? DEFAULT_KEYWORD_TRIGGER_WORD;
-  return new RegExp(`${triggerSource(word)}${atEnd ? "$" : ""}`, flags);
-}
-
-export function hasTrigger(
-  text: string,
-  triggerWord = DEFAULT_KEYWORD_TRIGGER_WORD,
-): boolean {
-  return triggerRegex(triggerWord).test(text);
-}
-
-export function endsWithTrigger(
-  textBeforeCursor: string,
-  triggerWord = DEFAULT_KEYWORD_TRIGGER_WORD,
-): boolean {
-  return triggerRegex(triggerWord, "iu", true).test(textBeforeCursor);
-}
+// Re-exported for the extension barrel and older callers; the implementations
+// now live in workflow-trigger.ts so the editor, commands, and classifier share
+// one boundary-regex definition.
+export { endsWithTrigger, hasTrigger } from "./workflow-trigger.js";
 
 /** Shared, mutable view of whether "workflows mode" is currently armed. */
 export interface WorkflowModeState {
   active: boolean;
   keywordTriggerEnabled: boolean;
   keywordTriggerWord?: string;
+  /** Every configured trigger word; the first mirrors `keywordTriggerWord`. */
+  keywordTriggerWords: string[];
+  /** Which trigger paths may arm a turn. */
+  triggerMode: WorkflowTriggerMode;
   suppressedKeywordText?: string;
 }
 
 export interface InstallWorkflowKeywordArmingOptions {
   settingsStore?: WorkflowSettingsStore;
+  /**
+   * Host model registry used by the semantic trigger. Omitted in production
+   * means "build the disk-backed registry lazily"; tests inject a double.
+   */
+  modelRegistry?: unknown;
+  /** Session model spec, used as a semantic-model fallback after the small tier. */
+  getSessionModel?: () => string | undefined;
+  /** Test seam for the semantic classifier's model call. */
+  semanticComplete?: SemanticCompletion;
 }
 
 /**
@@ -84,8 +77,10 @@ export interface InstallWorkflowKeywordArmingOptions {
  * isn't told "the trigger word you typed" on a path where no word was typed:
  *  - "keyword": the user typed the configured workflow trigger word.
  *  - "effort": standing `/effort` armed this turn (no workflow word was typed).
+ *  - "heuristic": the local intent score matched (no model call).
+ *  - "semantic": a bounded fast-model classification matched.
  */
-export type ArmReason = "keyword" | "effort";
+export type ArmReason = "keyword" | "effort" | "heuristic" | "semantic";
 
 /**
  * Appended to the effort-path directive: standing `/effort` arms on every
@@ -95,11 +90,18 @@ export type ArmReason = "keyword" | "effort";
 export const EFFORT_CONVERSATIONAL_ESCAPE =
   "This turn was armed by standing effort mode, not by an explicit workflow request: if it is conversational or trivial, skip the workflow and just respond directly.";
 
-/** The one-line, truthful "why armed" clause for each heuristic arming path. */
+/** The one-line, truthful "why armed" clause for each arming path. */
 function armReasonClause(reason: ArmReason): string {
-  return reason === "keyword"
-    ? "you typed the workflow trigger word, which counts as an explicit opt-in to multi-agent orchestration"
-    : "standing effort mode armed this turn (you did not explicitly ask for a workflow)";
+  switch (reason) {
+    case "keyword":
+      return "you typed the workflow trigger word, which counts as an explicit opt-in to multi-agent orchestration";
+    case "effort":
+      return "standing effort mode armed this turn (you did not explicitly ask for a workflow)";
+    case "heuristic":
+      return "a local heuristic recognized a multi-step orchestration request (no model was consulted)";
+    case "semantic":
+      return "a bounded semantic check (fast model) judged this a multi-step orchestration request (you did not type the trigger word)";
+  }
 }
 
 /**
@@ -191,7 +193,7 @@ export function registerWorkflowTriggerCommand(
 ): void {
   pi.registerCommand?.("workflows-trigger", {
     description:
-      "Keyword workflow trigger: on | off | set <word> | reset | status",
+      "Workflow trigger: on | off | mode <keyword|heuristic|semantic|hybrid> | words | add <word> | remove <word> | set <word> | reset | status",
     async handler(args: string, _ctx: ExtensionCommandContext) {
       const raw = args.trim();
       const [command = "status", ...rest] = raw.split(/\s+/);
@@ -210,8 +212,8 @@ export function registerWorkflowTriggerCommand(
         });
         await say(
           saved
-            ? `Workflows keyword trigger on — mentioning ${triggerDisplayName(state.keywordTriggerWord)} in an interactive message will auto-arm workflows mode. Saved for new sessions.`
-            : "Workflows keyword trigger on for this session, but the preference could not be saved.",
+            ? `Workflows auto-trigger on — mentioning ${triggerDisplayName(state.keywordTriggerWords)} in an interactive message can arm workflows mode. Saved for new sessions.`
+            : "Workflows auto-trigger on for this session, but the preference could not be saved.",
         );
         return;
       }
@@ -224,8 +226,95 @@ export function registerWorkflowTriggerCommand(
         });
         await say(
           saved
-            ? `Workflows keyword trigger off — messages can mention ${triggerDisplayName(state.keywordTriggerWord)} without forcing the workflow tool. Saved for new sessions. Use /workflows-trigger on to restore.`
-            : "Workflows keyword trigger off for this session, but the preference could not be saved. Use /workflows-trigger on to restore.",
+            ? `Workflows auto-trigger off — messages can mention ${triggerDisplayName(state.keywordTriggerWords)} without auto-arming workflows mode. Saved for new sessions. Use /workflows-trigger on to restore.`
+            : "Workflows auto-trigger off for this session, but the preference could not be saved. Use /workflows-trigger on to restore.",
+        );
+        return;
+      }
+      if (arg === "mode") {
+        const requested = (rest[0] ?? "").toLowerCase();
+        if (!requested) {
+          await say(
+            `Workflow trigger mode is "${state.triggerMode}". Usage: /workflows-trigger mode keyword | heuristic | semantic | hybrid`,
+          );
+          return;
+        }
+        if (!isTriggerModeValue(requested)) {
+          await say(
+            `Invalid mode "${requested}". Use keyword | heuristic | semantic | hybrid.`,
+          );
+          return;
+        }
+        state.triggerMode = requested;
+        state.suppressedKeywordText = undefined;
+        const saved = persistWorkflowTriggerSettings(settingsStore, {
+          triggerMode: requested,
+        });
+        await say(
+          saved
+            ? `Workflow trigger mode set to "${requested}". Saved for new sessions.`
+            : `Workflow trigger mode set to "${requested}" for this session, but the preference could not be saved.`,
+        );
+        return;
+      }
+      if (arg === "words") {
+        await say(
+          `Workflow trigger words: ${state.keywordTriggerWords.map((word) => `"${word}"`).join(", ")}. Usage: /workflows-trigger add <word> | remove <word> | set <word> | reset`,
+        );
+        return;
+      }
+      if (arg === "add") {
+        const word = normalizeKeywordTriggerWord(rest.join(" "));
+        if (!word) {
+          await say(
+            'Invalid trigger word. Use a non-empty term with no spaces and no leading "/", e.g. /workflows-trigger add ship',
+          );
+          return;
+        }
+        if (state.keywordTriggerWords.some((existing) => existing.toLowerCase() === word.toLowerCase())) {
+          await say(`"${word}" is already a workflow trigger word.`);
+          return;
+        }
+        const words = [...state.keywordTriggerWords, word];
+        applyTriggerWords(state, words);
+        const saved = persistWorkflowTriggerSettings(settingsStore, {
+          keywordTriggerWords: words,
+          keywordTriggerWord: words[0],
+        });
+        await say(
+          saved
+            ? `Added workflow trigger word "${word}". Saved for new sessions.`
+            : `Added workflow trigger word "${word}" for this session, but the preference could not be saved.`,
+        );
+        return;
+      }
+      if (arg === "remove") {
+        const word = normalizeKeywordTriggerWord(rest.join(" "));
+        if (!word) {
+          await say(
+            'Invalid trigger word. Use a non-empty term with no spaces and no leading "/", e.g. /workflows-trigger remove ship',
+          );
+          return;
+        }
+        const remaining = state.keywordTriggerWords.filter(
+          (existing) => existing.toLowerCase() !== word.toLowerCase(),
+        );
+        if (remaining.length === state.keywordTriggerWords.length) {
+          await say(`"${word}" is not a workflow trigger word.`);
+          return;
+        }
+        const words = remaining.length > 0 ? remaining : [DEFAULT_KEYWORD_TRIGGER_WORD];
+        applyTriggerWords(state, words);
+        const saved = persistWorkflowTriggerSettings(settingsStore, {
+          keywordTriggerWords: words,
+          keywordTriggerWord: words[0],
+        });
+        await say(
+          saved
+            ? remaining.length > 0
+              ? `Removed workflow trigger word "${word}". Saved for new sessions.`
+              : `Removed workflow trigger word "${word}"; the last word resets to "workflow". Saved for new sessions.`
+            : `Removed workflow trigger word "${word}" for this session, but the preference could not be saved.`,
         );
         return;
       }
@@ -238,10 +327,10 @@ export function registerWorkflowTriggerCommand(
           );
           return;
         }
-        state.keywordTriggerWord = keywordTriggerWord;
-        state.suppressedKeywordText = undefined;
+        applyTriggerWords(state, [keywordTriggerWord]);
         const saved = persistWorkflowTriggerSettings(settingsStore, {
           keywordTriggerWord,
+          keywordTriggerWords: [keywordTriggerWord],
         });
         await say(
           saved
@@ -251,10 +340,10 @@ export function registerWorkflowTriggerCommand(
         return;
       }
       if (arg === "reset") {
-        state.keywordTriggerWord = DEFAULT_KEYWORD_TRIGGER_WORD;
-        state.suppressedKeywordText = undefined;
+        applyTriggerWords(state, [DEFAULT_KEYWORD_TRIGGER_WORD]);
         const saved = persistWorkflowTriggerSettings(settingsStore, {
           keywordTriggerWord: DEFAULT_KEYWORD_TRIGGER_WORD,
+          keywordTriggerWords: [DEFAULT_KEYWORD_TRIGGER_WORD],
         });
         await say(
           saved
@@ -263,12 +352,21 @@ export function registerWorkflowTriggerCommand(
         );
         return;
       }
-      const keywordTriggerWord = resolvedTriggerWord(state.keywordTriggerWord);
       await say(
-        `Workflows keyword trigger is ${state.keywordTriggerEnabled ? "on" : "off"}; trigger word is "${keywordTriggerWord}". Changes are saved for new sessions. Usage: /workflows-trigger on | off | set <word> | reset | status`,
+        `Workflow auto-trigger is ${state.keywordTriggerEnabled ? "on" : "off"}; mode is "${state.triggerMode}"; trigger words: ${state.keywordTriggerWords.map((word) => `"${word}"`).join(", ")}. Changes take effect immediately and are saved for new sessions. Usage: /workflows-trigger on | off | mode <keyword|heuristic|semantic|hybrid> | words | add <word> | remove <word> | set <word> | reset | status`,
       );
     },
   });
+}
+
+function isTriggerModeValue(value: string): value is WorkflowTriggerMode {
+  return value === "keyword" || value === "heuristic" || value === "semantic" || value === "hybrid";
+}
+
+function applyTriggerWords(state: WorkflowModeState, words: string[]): void {
+  state.keywordTriggerWords = words;
+  state.keywordTriggerWord = words[0];
+  state.suppressedKeywordText = undefined;
 }
 
 /**
@@ -354,12 +452,14 @@ export function installWorkflowKeywordArming(
   options: InstallWorkflowKeywordArmingOptions = {},
 ): WorkflowModeState {
   const settingsStore = options.settingsStore ?? DEFAULT_SETTINGS_STORE;
-  const initialSettings = loadInitialWorkflowSettings(settingsStore);
+  const initialSettings = readRuntimeSettings(settingsStore);
+  let lastDiskSnapshot = initialSettings.snapshot;
   const state: WorkflowModeState = {
     active: false,
-    keywordTriggerEnabled: initialSettings.keywordTriggerEnabled ?? true,
-    keywordTriggerWord:
-      initialSettings.keywordTriggerWord ?? DEFAULT_KEYWORD_TRIGGER_WORD,
+    keywordTriggerEnabled: initialSettings.keywordTriggerEnabled,
+    keywordTriggerWord: initialSettings.keywordTriggerWords[0],
+    keywordTriggerWords: initialSettings.keywordTriggerWords,
+    triggerMode: initialSettings.triggerMode,
   };
 
   registerWorkflowTriggerCommand(pi, state, settingsStore);
@@ -370,36 +470,11 @@ export function installWorkflowKeywordArming(
   // The input hook runs before the turn starts; before_agent_start then injects
   // this note as a hidden custom message instead of rewriting the visible text.
   let pendingArm: { reason: ArmReason; extraDirective?: string } | null = null;
+  // Semantic mode cannot decide synchronously: stage the prompt, then classify
+  // in before_agent_start (which may await) and inject the hidden note there.
+  let semanticCandidate: { text: string } | null = null;
 
-  // When armed at submit time, stage a model-only note AND ensure the `workflow`
-  // tool is in the active tool set, so the model can call it. The note is
-  // injected on before_agent_start with display:false; the user's bubble is not
-  // rewritten. We keep all existing tools (bash, read, edit, write, web_search,
-  // etc.) because the model often needs them BEFORE writing the workflow script
-  // (e.g. exploring the codebase, reading files, searching for context). This
-  // only ADDS the workflow tool to the active set; no tools are removed (the
-  // original set is saved in `savedTools` and restored elsewhere).
-  //
-  // NOTE: we check event.text directly (hasTrigger) rather than state.active from
-  // the editor, because the editor's state is reset synchronously by submitValue()
-  // BEFORE the input event fires (the actual prompt processing is async).
-  pi.on("input", (event: InputEvent) => {
-    if (event.source !== "interactive" || !event.text) return;
-    // Arm either when the user typed the "workflow(s)" trigger, or when standing
-    // effort mode is on and the message is a substantive request.
-    const normalizedText = event.text.trim();
-    const suppressed = state.suppressedKeywordText === normalizedText;
-    if (suppressed) state.suppressedKeywordText = undefined;
-    const triggered =
-      state.keywordTriggerEnabled &&
-      !suppressed &&
-      hasTrigger(event.text, state.keywordTriggerWord);
-    const byEffort =
-      !triggered &&
-      !!effort &&
-      effort.level !== "off" &&
-      isSubstantive(event.text);
-    if (!triggered && !byEffort) return;
+  const ensureWorkflowTool = () => {
     try {
       if (savedTools === undefined) {
         savedTools = pi.getActiveTools?.() ?? [];
@@ -412,36 +487,149 @@ export function installWorkflowKeywordArming(
     } catch {
       // Tool restriction is best-effort; the armed directive still authorizes the workflow.
     }
-    // Effort path: the trigger word was NOT typed — this arms on ANY substantive
-    // message while standing effort is on. So the directive must (a) state the
-    // truthful "effort" reason (not "the word you typed"), and (b) let the model
-    // skip the workflow entirely on conversational/trivial turns, not just on
-    // questions about workflows.
-    const extra =
-      byEffort && effort
-        ? [effortDirective(effort.level), EFFORT_CONVERSATIONAL_ESCAPE]
-            .filter(Boolean)
-            .join(" ")
-        : undefined;
-    pendingArm = {
-      reason: byEffort ? "effort" : "keyword",
-      extraDirective: extra,
+  };
+
+  // Re-read settings on every hook so a Studio-side settings write takes effect
+  // in the current session. `readRuntimeSettings` is disk-mtime cached, so an
+  // unchanged file costs a stat, not a JSON parse; the snapshot comparison also
+  // preserves session-only command changes when a save failed.
+  const refreshSettings = (): TriggerRuntimeSettings => {
+    const disk = readRuntimeSettings(settingsStore);
+    if (disk.snapshot !== lastDiskSnapshot) {
+      lastDiskSnapshot = disk.snapshot;
+      state.keywordTriggerEnabled = disk.keywordTriggerEnabled;
+      state.keywordTriggerWords = disk.keywordTriggerWords;
+      state.keywordTriggerWord = disk.keywordTriggerWords[0];
+      state.triggerMode = disk.triggerMode;
+    }
+    return {
+      ...disk,
+      keywordTriggerEnabled: state.keywordTriggerEnabled,
+      keywordTriggerWords: state.keywordTriggerWords,
+      triggerMode: state.triggerMode,
     };
+  };
+
+  // When armed at submit time, stage a model-only note AND ensure the `workflow`
+  // tool is in the active tool set, so the model can call it. The note is
+  // injected on before_agent_start with display:false; the user's bubble is not
+  // rewritten. We keep all existing tools (bash, read, edit, write, web_search,
+  // etc.) because the model often needs them BEFORE writing the workflow script
+  // (e.g. exploring the codebase, reading files, searching for context). This
+  // only ADDS the workflow tool to the active set; no tools are removed (the
+  // original set is saved in `savedTools` and restored elsewhere).
+  //
+  // NOTE: we check event.text directly rather than state.active from the editor,
+  // because the editor's state is reset synchronously by submitValue() BEFORE the
+  // input event fires (the actual prompt processing is async).
+  pi.on("input", (event: InputEvent) => {
+    if (event.source !== "interactive" || !event.text) return;
+    const settings = refreshSettings();
+    const normalizedText = event.text.trim();
+    const suppressed = state.suppressedKeywordText === normalizedText;
+    if (suppressed) state.suppressedKeywordText = undefined;
+    pendingArm = null;
+    semanticCandidate = null;
+
+    // Keyword: the historical explicit opt-in path. It is checked in every
+    // mode — a typed trigger word always arms, even when semantic detection is
+    // enabled — and in hybrid mode it short-circuits the other paths.
+    const keywordMatched =
+      settings.keywordTriggerEnabled && !suppressed
+        ? matchesKeywordTriggers(event.text, settings.keywordTriggerWords)
+        : null;
+    // Effort is a standing opt-in independent of the trigger mode.
+    const byEffort =
+      !keywordMatched &&
+      !!effort &&
+      effort.level !== "off" &&
+      isSubstantive(event.text);
+    // Heuristic: pure local scoring, no model call.
+    const byHeuristic =
+      !keywordMatched &&
+      !byEffort &&
+      settings.keywordTriggerEnabled &&
+      (settings.triggerMode === "heuristic" || settings.triggerMode === "hybrid") &&
+      scoreHeuristicWorkflowIntent(event.text, settings.heuristic).matched;
+
+    if (keywordMatched || byEffort || byHeuristic) {
+      ensureWorkflowTool();
+      // Effort path: the trigger word was NOT typed — this arms on ANY substantive
+      // message while standing effort is on. So the directive must (a) state the
+      // truthful "effort" reason (not "the word you typed"), and (b) let the model
+      // skip the workflow entirely on conversational/trivial turns, not just on
+      // questions about workflows.
+      const extra =
+        byEffort && effort
+          ? [effortDirective(effort.level), EFFORT_CONVERSATIONAL_ESCAPE]
+              .filter(Boolean)
+              .join(" ")
+          : undefined;
+      pendingArm = {
+        reason: keywordMatched ? "keyword" : byEffort ? "effort" : "heuristic",
+        extraDirective: extra,
+      };
+      return;
+    }
+
+    // Semantic/hybrid: defer to before_agent_start, which can await the
+    // bounded classifier. The input hook itself never blocks on the network.
+    if (
+      settings.keywordTriggerEnabled &&
+      (settings.triggerMode === "semantic" || settings.triggerMode === "hybrid")
+    ) {
+      semanticCandidate = { text: event.text };
+    }
   });
 
   // Keep the user's bubble untouched: the arming note is model-only context.
-  pi.on("before_agent_start", (event: BeforeAgentStartEvent) => {
+  pi.on("before_agent_start", async (event: BeforeAgentStartEvent) => {
     // `reason` exists on newer hosts; older hosts fire this only for prompts.
     const reason = (event as BeforeAgentStartEvent & { reason?: string })
       .reason;
-    if ((reason !== undefined && reason !== "prompt") || pendingArm === null)
+    if (reason !== undefined && reason !== "prompt") return;
+    // Re-read here too: a Studio-side write between submit and turn start must
+    // take effect without a restart.
+    const settings = refreshSettings();
+    if (pendingArm !== null) {
+      const arm = pendingArm;
+      pendingArm = null;
+      semanticCandidate = null;
+      return {
+        message: {
+          customType: WORKFLOW_ARMED_MESSAGE_TYPE,
+          content: buildArmedWorkflowDirective(arm),
+          display: false,
+        },
+      };
+    }
+    const candidate = semanticCandidate;
+    semanticCandidate = null;
+    if (!candidate) return;
+    if (
+      !settings.keywordTriggerEnabled ||
+      (settings.triggerMode !== "semantic" && settings.triggerMode !== "hybrid")
+    ) {
       return;
-    const arm = pendingArm;
-    pendingArm = null;
+    }
+    const result = await classifySemanticWorkflowIntent(
+      event.prompt || candidate.text,
+      {
+        settings: settings.semantic,
+        modelRegistry: options.modelRegistry,
+        sessionModel: options.getSessionModel?.(),
+        complete: options.semanticComplete,
+      },
+    );
+    if (!result.shouldArm) return;
+    ensureWorkflowTool();
     return {
       message: {
         customType: WORKFLOW_ARMED_MESSAGE_TYPE,
-        content: buildArmedWorkflowDirective(arm),
+        content: buildArmedWorkflowDirective({
+          reason: "semantic",
+          extraDirective: `Semantic check: confidence ${result.confidence.toFixed(2)}${result.reason ? ` (${result.reason})` : ""}.`,
+        }),
         display: false,
       },
     };
@@ -450,6 +638,7 @@ export function installWorkflowKeywordArming(
   // Restore the user's full tool set once the forced turn completes.
   pi.on("turn_end", () => {
     pendingArm = null;
+    semanticCandidate = null;
     if (savedTools === undefined) return;
     const restore = savedTools;
     savedTools = undefined;
@@ -468,22 +657,40 @@ const DEFAULT_SETTINGS_STORE: WorkflowSettingsStore = {
   save: saveWorkflowSettings,
 };
 
-function loadInitialWorkflowSettings(
-  settingsStore: WorkflowSettingsStore,
-): WorkflowSettings {
+interface TriggerRuntimeSettings {
+  keywordTriggerEnabled: boolean;
+  keywordTriggerWords: string[];
+  triggerMode: WorkflowTriggerMode;
+  heuristic: Required<WorkflowHeuristicTriggerSettings>;
+  semantic: Required<WorkflowSemanticTriggerSettings>;
+  /** JSON snapshot used to detect real disk changes between hooks. */
+  snapshot: string;
+}
+
+function readRuntimeSettings(settingsStore: WorkflowSettingsStore): TriggerRuntimeSettings {
+  let settings: WorkflowSettings = {};
+  let snapshot = "{}";
   try {
-    const settings = settingsStore.load();
-    return {
-      keywordTriggerEnabled: settings.keywordTriggerEnabled,
-      keywordTriggerWord:
-        normalizeKeywordTriggerWord(settings.keywordTriggerWord) ??
-        DEFAULT_KEYWORD_TRIGGER_WORD,
-    };
+    settings = settingsStore.load() ?? {};
+    snapshot = settingsSnapshot(settings);
   } catch {
-    return {
-      keywordTriggerEnabled: true,
-      keywordTriggerWord: DEFAULT_KEYWORD_TRIGGER_WORD,
-    };
+    // Missing/corrupt settings fall back to the historical defaults.
+  }
+  return {
+    keywordTriggerEnabled: settings.keywordTriggerEnabled ?? true,
+    keywordTriggerWords: resolveTriggerWords(settings),
+    triggerMode: resolveTriggerMode(settings),
+    heuristic: resolveHeuristicSettings(settings),
+    semantic: resolveSemanticSettings(settings),
+    snapshot,
+  };
+}
+
+function settingsSnapshot(settings: WorkflowSettings): string {
+  try {
+    return JSON.stringify(settings);
+  } catch {
+    return "";
   }
 }
 
@@ -499,18 +706,11 @@ function persistWorkflowTriggerSettings(
   }
 }
 
-function resolvedTriggerWord(keywordTriggerWord: string | undefined): string {
-  return (
-    normalizeKeywordTriggerWord(keywordTriggerWord) ??
-    DEFAULT_KEYWORD_TRIGGER_WORD
-  );
-}
-
-function triggerDisplayName(keywordTriggerWord: string | undefined): string {
-  const word = resolvedTriggerWord(keywordTriggerWord);
-  return word.toLowerCase() === DEFAULT_KEYWORD_TRIGGER_WORD
-    ? "workflow/workflows"
-    : `"${word}"`;
+function triggerDisplayName(words: readonly string[]): string {
+  if (words.length === 1 && words[0].toLowerCase() === DEFAULT_KEYWORD_TRIGGER_WORD) {
+    return "workflow/workflows";
+  }
+  return words.map((word) => `"${word}"`).join(", ");
 }
 
 function persistProgressSettings(

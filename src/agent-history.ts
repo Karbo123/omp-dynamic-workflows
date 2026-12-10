@@ -1,12 +1,18 @@
 export type AgentHistoryRole = "user" | "assistant" | "tool";
 
-export type AgentHistoryKind = "text" | "toolCall" | "toolResult" | "error";
+export type AgentHistoryKind = "text" | "thinking" | "toolCall" | "toolResult" | "error";
 
 export interface AgentHistoryEntry {
   role: AgentHistoryRole;
   kind: AgentHistoryKind;
   text: string;
   toolName?: string;
+  /** Provider/tool call id, used to pair a call with its result in the pager. */
+  toolCallId?: string;
+  /** Structured tool arguments (trimmed), so the pager can render native chips/diffs. */
+  arguments?: Record<string, unknown>;
+  /** Structured tool-result details (trimmed: diff, filePath, exitCode, totalLines, truncated, …). */
+  details?: Record<string, unknown>;
   /** Source path for file-oriented tool calls rendered specially by the pager. */
   path?: string;
   /** Pi's display-oriented edit diff, preserved from EditToolDetails. */
@@ -21,9 +27,14 @@ export interface AgentHistoryOptions {
   maxTotalChars?: number;
 }
 
-const DEFAULT_MAX_ENTRIES = 40;
-const DEFAULT_MAX_TEXT_CHARS = 2000;
-const DEFAULT_MAX_TOTAL_CHARS = 20000;
+const DEFAULT_MAX_ENTRIES = 80;
+const DEFAULT_MAX_TEXT_CHARS = 3000;
+const DEFAULT_MAX_TOTAL_CHARS = 60000;
+
+/** Any single string field in structured arguments/details is capped at this length. */
+const MAX_STRUCTURED_STRING_CHARS = 1200;
+/** Defensive bound for recursive argument/detail trimming (tool args are shallow). */
+const MAX_STRUCTURED_DEPTH = 8;
 
 export function compactAgentHistory(messages: unknown[], options: AgentHistoryOptions = {}): AgentHistoryEntry[] {
   const maxEntries = positiveInt(options.maxEntries, DEFAULT_MAX_ENTRIES);
@@ -49,6 +60,8 @@ export function compactAgentHistory(messages: unknown[], options: AgentHistoryOp
         if (!block || typeof block.type !== "string") continue;
         if (block.type === "text" && typeof block.text === "string" && block.text.trim()) {
           entries.push({ role: "assistant", kind: "text", text: block.text, timestamp });
+        } else if (block.type === "thinking" && typeof block.thinking === "string" && block.thinking.trim()) {
+          entries.push({ role: "assistant", kind: "thinking", text: block.thinking, timestamp });
         } else if (block.type === "toolCall" && typeof block.name === "string") {
           const args = asRecord(block.arguments);
           const filePath =
@@ -59,6 +72,8 @@ export function compactAgentHistory(messages: unknown[], options: AgentHistoryOp
             role: "assistant",
             kind: "toolCall",
             toolName: block.name,
+            toolCallId: typeof block.id === "string" ? block.id : undefined,
+            arguments: trimStructured(args),
             // A write's JSON envelope is both noisy and likely to be truncated
             // into invalid JSON. Preserve its source directly so the pager can
             // render it as code. Edit calls retain their path so the pager can
@@ -84,6 +99,8 @@ export function compactAgentHistory(messages: unknown[], options: AgentHistoryOp
         role: "tool",
         kind: message.isError ? "error" : "toolResult",
         toolName,
+        toolCallId: typeof message.toolCallId === "string" ? message.toolCallId : undefined,
+        details: trimStructured(details),
         text,
         diff,
         isError: Boolean(message.isError),
@@ -108,18 +125,74 @@ function fitEntries(
     const remaining = maxTotalChars - total;
     if (remaining <= 0) break;
 
+    // Structured arguments/details are display payload too: count their JSON
+    // length against the same per-entry/total budget, and drop them (rather
+    // than truncating mid-JSON) when they cannot fit alongside the text.
+    let structured = 0;
+    let structuredLength = 0;
+    if (entry.arguments || entry.details) {
+      structuredLength = structuredSize(entry.arguments) + structuredSize(entry.details);
+    }
+    let entryBudget = Math.min(maxTextChars, remaining);
+    if (structuredLength > 0 && structuredLength <= entryBudget) {
+      structured = structuredLength;
+      entryBudget -= structuredLength;
+    } else {
+      entry.arguments = undefined;
+      entry.details = undefined;
+    }
+
     // Treat an edit diff as the entry's primary display payload. Keeping it
     // within the same per-entry and total bounds prevents EditToolDetails from
     // bypassing history compaction with a large changed file.
-    let entryBudget = Math.min(maxTextChars, remaining);
     const diff = entry.diff ? truncateText(entry.diff, entryBudget) : undefined;
     entryBudget -= diff?.length ?? 0;
-    const text = truncateText(entry.text, entryBudget);
+    const text = truncateText(entry.text, Math.max(0, entryBudget));
     fitted.unshift({ ...entry, text, diff });
-    total += text.length + (diff?.length ?? 0);
+    total += text.length + (diff?.length ?? 0) + structured;
   }
 
   return fitted;
+}
+
+function structuredSize(value: Record<string, unknown> | undefined): number {
+  if (!value) return 0;
+  try {
+    return JSON.stringify(value).length;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Recursively cap any string field in structured tool data. Keeps the object
+ * shape (so the pager can still read `filePath`, `exitCode`, etc.) while a
+ * pasted 200KB file body cannot bloat the run JSON.
+ */
+function trimStructured(
+  value: Record<string, unknown> | undefined,
+  depth = 0,
+): Record<string, unknown> | undefined {
+  if (!value) return undefined;
+  const trimmed: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(value)) {
+    trimmed[key] = trimStructuredValue(entry, depth);
+  }
+  return trimmed;
+}
+
+function trimStructuredValue(value: unknown, depth: number): unknown {
+  if (typeof value === "string") return truncateText(value, MAX_STRUCTURED_STRING_CHARS);
+  if (depth >= MAX_STRUCTURED_DEPTH || !value || typeof value !== "object") return value;
+  if (Array.isArray(value)) {
+    return value.map((item) => trimStructuredValue(item, depth + 1));
+  }
+  const record = value as Record<string, unknown>;
+  const trimmed: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(record)) {
+    trimmed[key] = trimStructuredValue(entry, depth + 1);
+  }
+  return trimmed;
 }
 
 function textFromContent(content: unknown): string {
