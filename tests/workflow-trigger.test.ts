@@ -11,7 +11,9 @@ import {
 } from "../src/workflow-trigger.js";
 import {
   installWorkflowKeywordArming,
+  registerWorkflowTriggerCommand,
   WORKFLOW_ARMED_MESSAGE_TYPE,
+  type WorkflowModeState,
 } from "../src/workflow-editor.js";
 
 const tempDirs: string[] = [];
@@ -399,5 +401,122 @@ describe("semantic before_agent_start arming", () => {
     })) as { message: { content: string } };
     expect(armed.message.content).toContain("typed the workflow trigger word");
     expect(calls).toBe(0);
+  });
+});
+
+describe("/workflows-trigger command", () => {
+  /** 只读 stub：记录每次保存的 patch，state 由被测命令自己改。 */
+  function harness() {
+    const saved: Record<string, unknown>[] = [];
+    const messages: string[] = [];
+    let spec: { handler(args: string, ctx: unknown): Promise<void> } | null = null;
+    const pi = {
+      registerCommand(name: string, value: { handler(args: string, ctx: unknown): Promise<void> }) {
+        if (name === "workflows-trigger") spec = value;
+      },
+      sendMessage(message: { content: string }) {
+        messages.push(message.content);
+      },
+    } as unknown as ExtensionAPI;
+    const store = {
+      load: () => ({}) as WorkflowSettings,
+      save: (patch: Partial<WorkflowSettings>) => {
+        saved.push(patch as Record<string, unknown>);
+        return true;
+      },
+    };
+    const state: WorkflowModeState = {
+      active: false,
+      keywordTriggerEnabled: true,
+      keywordTriggerWord: "workflow",
+      keywordTriggerWords: ["workflow"],
+      triggerMode: "keyword",
+    };
+    registerWorkflowTriggerCommand(pi, state, store);
+    if (spec === null) throw new Error("workflows-trigger command was not registered");
+    return { state, saved, messages, run: (args: string) => spec!.handler(args, {}) };
+  }
+
+  test("mode switches the trigger path and persists it; an unknown mode is rejected", async () => {
+    const h = harness();
+    await h.run("mode heuristic");
+    expect(h.state.triggerMode).toBe("heuristic");
+    expect(h.saved.at(-1)).toMatchObject({ triggerMode: "heuristic" });
+    await h.run("mode nope");
+    expect(h.state.triggerMode).toBe("heuristic");
+    expect(h.messages.at(-1)).toContain('Invalid mode "nope"');
+  });
+
+  test("add/remove maintain the word list and mirror the first word", async () => {
+    const h = harness();
+    await h.run("add ship");
+    expect(h.state.keywordTriggerWords).toEqual(["workflow", "ship"]);
+    expect(h.saved.at(-1)).toMatchObject({ keywordTriggerWords: ["workflow", "ship"], keywordTriggerWord: "workflow" });
+    await h.run("add ship");
+    expect(h.messages.at(-1)).toContain("already a workflow trigger word");
+    await h.run("remove ship");
+    expect(h.state.keywordTriggerWords).toEqual(["workflow"]);
+    await h.run("remove ship");
+    expect(h.messages.at(-1)).toContain("is not a workflow trigger word");
+  });
+
+  test("on/off flip the keyword switch and persist it", async () => {
+    const h = harness();
+    await h.run("off");
+    expect(h.state.keywordTriggerEnabled).toBe(false);
+    expect(h.saved.at(-1)).toMatchObject({ keywordTriggerEnabled: false });
+    await h.run("on");
+    expect(h.state.keywordTriggerEnabled).toBe(true);
+    expect(h.saved.at(-1)).toMatchObject({ keywordTriggerEnabled: true });
+  });
+});
+
+describe("heuristic bounds and semantic request shape", () => {
+  test("honours custom minChars / minActionSignals", () => {
+    const request = "compare the two approaches in parallel";
+    // 默认阈值（2 类动作）命中；抬高 minChars 同一句变成"太短"。
+    expect(scoreHeuristicWorkflowIntent(request).matched).toBe(true);
+    expect(scoreHeuristicWorkflowIntent(request, { minChars: 200 }).reasons).toContain("too-short");
+    // 把动作信号要求抬到 3：只有 2 类动作、没有结构信号的请求被拒。
+    expect(scoreHeuristicWorkflowIntent(request, { minActionSignals: 3 }).matched).toBe(false);
+  });
+
+  test("caps the classifier at 80 tokens and sends the trimmed prompt", async () => {
+    const model = fakeModel("test", "heavy");
+    const seen: { maxTokens: number; prompt: string; systemPrompt: string; model: unknown }[] = [];
+    const result = await classifySemanticWorkflowIntent("  Refactor every package and add tests across the repo  ", {
+      settings: { model: "test/heavy" },
+      modelRegistry: fakeRegistry(model),
+      complete: async (request) => {
+        seen.push(request);
+        return '{"workflow":true,"confidence":0.9,"reason":"multi-step"}';
+      },
+    });
+    expect(result.shouldArm).toBe(true);
+    expect(seen[0]!.maxTokens).toBe(80);
+    expect(seen[0]!.prompt).toBe("Refactor every package and add tests across the repo");
+    expect(seen[0]!.systemPrompt).toContain('"workflow":true');
+    expect((seen[0]!.model as { id: string }).id).toBe("heavy");
+  });
+
+  test("falls back to the lightest available model when no spec resolves", async () => {
+    const heavy = { ...fakeModel("test", "heavy"), cost: { input: 1, output: 50, cacheRead: 0, cacheWrite: 0 } };
+    const light = { ...fakeModel("test", "light"), cost: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 } };
+    const registry = {
+      getAll: () => [heavy, light],
+      getAvailable: () => [heavy, light],
+      getApiKey: async () => "k",
+      hasConfiguredAuth: () => true,
+    };
+    const seen: unknown[] = [];
+    await classifySemanticWorkflowIntent("Refactor every package and add tests across the repo", {
+      settings: {},
+      modelRegistry: registry,
+      complete: async (request) => {
+        seen.push(request.model);
+        return '{"workflow":false,"confidence":0.1,"reason":"single"}';
+      },
+    });
+    expect((seen[0] as { id: string }).id).toBe("light");
   });
 });
