@@ -188,7 +188,9 @@ export function createWorkflowTool(options: WorkflowToolOptions = {}): ToolDefin
       // 会话 id，之后 manager 里那份会过期，run record 的 sessionId 就会指向别的会话，
       // Studio 的 workflow 面板按会话过滤时看不到这个 run。工具执行时读一次实时 id 纠正它。
       try {
-        manager.setSessionId(ctx.sessionManager?.getSessionId());
+        const liveSessionId = ctx.sessionManager?.getSessionId();
+        // 空值不清掉 session_start 记下的 id：工具上下文没有 sessionManager 的宿主照样能按会话归档。
+        if (typeof liveSessionId === "string" && liveSessionId !== "") manager.setSessionId(liveSessionId);
       } catch {
         // Host without a session manager: keep the value captured at session_start.
       }
